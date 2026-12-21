@@ -42,6 +42,9 @@ class AudioPlayback:
         samples,
         sample_rate: int,
         on_started: Callable[[], None] | None = None,
+        *,
+        cancel: threading.Event | None = None,
+        on_first_audio: Callable[[], None] | None = None,
     ) -> bool:
         """Play mono float audio; return False if stopped before the end."""
         try:
@@ -67,6 +70,8 @@ class AudioPlayback:
             self._stop_event = stop_event
 
         try:
+            if cancel is not None and cancel.is_set():
+                return False
             if on_started is not None:
                 on_started()
             with sd.OutputStream(
@@ -77,7 +82,9 @@ class AudioPlayback:
                 blocksize=self.block_frames,
             ) as stream:
                 for start in range(0, audio.size, self.block_frames):
-                    if stop_event.is_set():
+                    if stop_event.is_set() or (cancel is not None and cancel.is_set()):
+                        if start == 0 and cancel is not None:
+                            return False
                         ramp_frames = max(1, int(sample_rate * 0.005))
                         ramp = np.linspace(
                             float(audio[max(0, start - 1)]),
@@ -89,7 +96,9 @@ class AudioPlayback:
                         return False
                     block = audio[start : start + self.block_frames]
                     stream.write(block.reshape(-1, 1))
-            return not stop_event.is_set()
+                    if start == 0 and on_first_audio is not None:
+                        on_first_audio()
+            return not stop_event.is_set() and (cancel is None or not cancel.is_set())
         except Exception as exc:
             if isinstance(exc, PlaybackError):
                 raise

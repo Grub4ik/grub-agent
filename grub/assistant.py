@@ -13,6 +13,7 @@ from .agent import AgentCore
 from .audio import AudioCapture, AudioError, Recording
 from .feedback import FeedbackManager
 from .llm import OllamaClient, OllamaError
+from .parallel_speech import speak_in_parallel
 from .playback import AudioPlayback, PlaybackError
 from .stt import STTError, WhisperSTT
 from .tts import SpeechSynthesizer, TTSError
@@ -87,6 +88,8 @@ class VoiceAssistant:
         feedback: FeedbackManager | None = None,
         tts: SpeechSynthesizer | None = None,
         playback: AudioPlayback | None = None,
+        *,
+        parallel_speech: bool = False,
     ) -> None:
         self.audio = audio
         self.stt = stt
@@ -95,6 +98,8 @@ class VoiceAssistant:
         self.feedback = feedback or FeedbackManager()
         self.tts = tts
         self.playback = playback or AudioPlayback()
+        self.parallel_speech = parallel_speech
+        self._speech_cancel: threading.Event | None = None
 
         self._state = AssistantState.IDLE
         self._state_lock = threading.Lock()
@@ -159,7 +164,7 @@ class VoiceAssistant:
                     self.audio.cancel_recording()
                 except Exception as exc:
                     print(f"[AUDIO] Could not close recording stream: {exc}", file=sys.stderr)
-            self.playback.stop()
+            self._stop_speech()
             self._stop_listener()
             if self._worker is not None and self._worker.is_alive():
                 self._worker.join()
@@ -210,7 +215,7 @@ class VoiceAssistant:
             self._f8_down = False
             if self._accepted_f8_press:
                 self._accepted_f8_press = False
-                self._events.put(("released", None))
+                self._events.put(("released", time.perf_counter()))
 
     def _run_global_loop(self) -> bool:
         while True:
@@ -219,6 +224,8 @@ class VoiceAssistant:
             except queue.Empty:
                 if self._listener is None or not self._listener.is_alive():
                     self._abort_recording("keyboard listener exited")
+                    if self.parallel_speech:
+                        self._stop_speech()
                     self._wait_for_worker()
                     return False
                 continue
@@ -226,7 +233,7 @@ class VoiceAssistant:
             if event == "pressed":
                 self._begin_recording()
             elif event == "released":
-                self._finish_recording()
+                self._finish_recording(payload)
             elif event == "processing_done":
                 self._finish_processing(payload)
             elif event == "interrupt_speech":
@@ -244,7 +251,7 @@ class VoiceAssistant:
             self._set_state(AssistantState.ERROR)
             print(f"[ERROR] Could not start recording: {exc}", file=sys.stderr)
 
-    def _finish_recording(self) -> None:
+    def _finish_recording(self, released_at: float | None = None) -> None:
         current = self.state
         if current is AssistantState.ERROR:
             self._recover_to_idle()
@@ -267,13 +274,13 @@ class VoiceAssistant:
             self._recover_to_idle()
             return
         self._set_state(AssistantState.PROCESSING)
-        self._start_processing(recording)
+        self._start_processing(recording, released_at)
 
-    def _start_processing(self, recording: Recording) -> None:
+    def _start_processing(self, recording: Recording, released_at: float | None = None) -> None:
         def run_request() -> None:
             error = None
             try:
-                self.process_recording(recording)
+                self.process_recording(recording, released_at=released_at)
             except Exception as exc:
                 error = exc
             finally:
@@ -305,7 +312,12 @@ class VoiceAssistant:
             return
         self._pending_speech_interrupt = True
         print("[AUDIO] Speech interrupted; preparing to listen.")
-        # This only sets an event. The playback worker closes the stream safely.
+        self._stop_speech()
+
+    def _stop_speech(self) -> None:
+        with self._state_lock:
+            if self._speech_cancel is not None:
+                self._speech_cancel.set()
         self.playback.stop()
 
     def _is_f8_down(self) -> bool:
@@ -379,7 +391,7 @@ class VoiceAssistant:
         with self._state_lock:
             self._state = state
 
-    def process_recording(self, recording: Recording) -> None:
+    def process_recording(self, recording: Recording, *, released_at: float | None = None) -> None:
         request_started = time.perf_counter()
         text, stt_time = self.stt.transcribe(recording.samples)
         if not text.strip():
@@ -405,7 +417,28 @@ class VoiceAssistant:
         print(f"[LLM] Time: {agent_response.llm_seconds:.2f}s")
         print(f"[GRUB] Total processing time: {total_time:.2f}s")
         if self.tts is not None:
-            self._speak(answer)
+            if self.parallel_speech:
+                self._speak_fragments(answer, released_at if released_at is not None else request_started)
+            else:
+                self._speak(answer)
+
+    def _speak_fragments(self, answer: str, started_at: float) -> None:
+        cancel = threading.Event()
+        with self._state_lock:
+            self._speech_cancel = cancel
+            # Keep F8 cancellation active during synthesis and between fragments.
+            self._state = AssistantState.SPEAKING
+
+        def first_audio() -> None:
+            print(f"[AUDIO] Time to first output block: {time.perf_counter() - started_at:.3f}s.")
+
+        try:
+            speak_in_parallel(answer, self.tts, self.playback, cancel, first_audio)
+        except (TTSError, PlaybackError) as exc:
+            print(f"[AUDIO] Parallel speech failed: {exc}", file=sys.stderr)
+        finally:
+            with self._state_lock:
+                self._speech_cancel = None
 
     def _speak(self, answer: str) -> None:
         try:

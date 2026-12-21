@@ -71,6 +71,10 @@ def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Local Grub voice assistant")
     parser.add_argument("--no-tts", action="store_true", help="disable speech synthesis")
     parser.add_argument(
+        "--parallel-speech", action="store_true",
+        help="experimentally synthesize the next sentence during playback",
+    )
+    parser.add_argument(
         "--voice",
         choices=SUPPORTED_VOICES,
         default=_choice_env("GRUB_TTS_VOICE", SUPPORTED_VOICES, None),
@@ -350,7 +354,10 @@ def main() -> int:
         )
         playback = AudioPlayback(device=playback_device, volume=tts_volume)
         try:
-            VoiceAssistant(audio, stt, llm, agent, feedback, tts, playback).run()
+            VoiceAssistant(
+                audio, stt, llm, agent, feedback, tts, playback,
+                parallel_speech=args.parallel_speech,
+            ).run()
         finally:
             smartled.close()
             llm.close()
