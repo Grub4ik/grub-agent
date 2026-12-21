@@ -43,6 +43,8 @@ from grub.tools import (
     play_youtube_video,
     web_search,
 )
+from grub.tools.playlists import PLAY_PLAYLIST_SCHEMA, STOP_MUSIC_SCHEMA, PlaylistTools
+from grub.tools.work_protocol import WORK_PROTOCOL_SCHEMA, WorkProtocol
 from grub.tts import (
     SUPPORTED_DEVICES,
     SUPPORTED_ENGINES,
@@ -72,25 +74,25 @@ def _parser() -> argparse.ArgumentParser:
         "--voice",
         choices=SUPPORTED_VOICES,
         default=_choice_env("GRUB_TTS_VOICE", SUPPORTED_VOICES, None),
-        help="Supertonic voice (default M1)",
+        help="TTS voice (Kitten defaults to Dmitri; Supertonic defaults to M1)",
     )
     parser.add_argument(
         "--tts-engine",
         choices=SUPPORTED_ENGINES,
-        default=_choice_env("GRUB_TTS_ENGINE", SUPPORTED_ENGINES, "supertonic"),
-        help="speech engine: supertonic",
+        default=_choice_env("GRUB_TTS_ENGINE", SUPPORTED_ENGINES, "kitten"),
+        help="speech engine: kitten (default) or supertonic",
     )
     parser.add_argument(
         "--tts-device",
         choices=SUPPORTED_DEVICES,
         default="cpu",
-        help="TTS device; Supertonic uses CPU ONNX Runtime",
+        help="TTS device; both supported engines use CPU ONNX Runtime",
     )
     parser.add_argument(
         "--tts-language",
         choices=SUPPORTED_LANGUAGES,
-        default=_choice_env("GRUB_TTS_LANGUAGE", SUPPORTED_LANGUAGES, "na"),
-        help="Supertonic text language: na (mixed/unknown), ru, or en",
+        default=_choice_env("GRUB_TTS_LANGUAGE", SUPPORTED_LANGUAGES, "ru"),
+        help="TTS text language: ru by default, or na/en for supported engines",
     )
     parser.add_argument(
         "--playback-device",
@@ -292,7 +294,29 @@ def main() -> int:
                 handler=partial(forget_user_fact, memory),
                 permission="write",
             )
+        playlist_tools = PlaylistTools()
+        registry.register(
+            name="play_playlist",
+            description="Play a Rhythmbox playlist. Omit name for Work. Use the exact user-requested name; never guess or replace it. Similar names require confirmation on the next user turn.",
+            parameters=PLAY_PLAYLIST_SCHEMA, handler=playlist_tools.play_playlist, permission="write",
+        )
+        registry.register(
+            name="stop_music", description="Stop current Rhythmbox music playback without closing the player.",
+            parameters=STOP_MUSIC_SCHEMA, handler=playlist_tools.stop_music, permission="write",
+        )
+        work_protocol = WorkProtocol(smartled, playlist_tools)
+        registry.register(
+            name="start_work_protocol",
+            description="Start the fixed Work protocol: play the Work playlist and send the LED rainbow preset, then open ChatGPT Desktop if the KarVPN route passes its check.",
+            parameters=WORK_PROTOCOL_SCHEMA, handler=work_protocol.start, permission="write",
+        )
+        registry.register(
+            name="stop_work_protocol",
+            description="End the Work protocol and stop only its Rhythmbox playback. Sends no LED command.",
+            parameters=WORK_PROTOCOL_SCHEMA, handler=work_protocol.stop, permission="write",
+        )
         agent = AgentCore(
+            playlist_tools=playlist_tools,
             llm=llm,
             registry=registry,
             executor=ToolExecutor(
@@ -304,6 +328,10 @@ def main() -> int:
                     "smartled_start_spectrum",
                     "smartled_stop_audio_mode",
                     "youtube_play_video",
+                    "play_playlist",
+                    "stop_music",
+                    "start_work_protocol",
+                    "stop_work_protocol",
                     "memory_save_fact",
                     "memory_forget_fact",
                 }},

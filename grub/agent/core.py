@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import threading
-from typing import Any
+from typing import Any, TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from ..tools.playlists import PlaylistTools
 
 from ..llm import OllamaClient
 from .executor import ToolExecutor
@@ -24,11 +27,13 @@ class AgentCore:
         history_turns: int = 10,
         max_tool_rounds: int = MAX_TOOL_ROUNDS,
         max_tool_calls: int = MAX_TOOL_CALLS,
+        playlist_tools: PlaylistTools | None = None,
     ) -> None:
         if history_turns < 1:
             raise ValueError("history_turns must be at least 1.")
         if max_tool_rounds < 1 or max_tool_calls < 1:
             raise ValueError("Tool-call limits must be positive.")
+        self.playlist_tools = playlist_tools
         self.llm = llm
         self.registry = registry
         self.executor = executor
@@ -52,6 +57,19 @@ class AgentCore:
             llm_seconds = 0.0
             calls_used = 0
             rounds_used = 0
+
+            confirmed = self.playlist_tools.begin_turn(user_text) if self.playlist_tools else None
+            if confirmed is not None:
+                call = ToolCall("play_playlist", {"name": confirmed})
+                result = self.executor.execute(call)
+                messages.append({"role": "assistant", "content": "", "tool_calls": [
+                    {"function": {"name": call.name, "arguments": call.arguments}}
+                ]})
+                messages.append(self._tool_message(result))
+                text = (result.data["message"] if result.success else self._failure_summary({call.name: result.error or "Tool failed"}))
+                messages.append({"role": "assistant", "content": text})
+                self._save_turn(messages[turn_start:])
+                return AgentResponse(text, 0.0, 1, (result,))
 
             while True:
                 raw_message, elapsed = self.llm.chat_messages(messages, tools=self.registry.schemas())
@@ -91,7 +109,7 @@ class AgentCore:
 
                 rounds_used += 1
                 call_limit_reached = False
-                for raw_call in raw_calls:
+                for call_index, raw_call in enumerate(raw_calls):
                     call = ToolCall.from_ollama(raw_call)
                     if calls_used >= self.max_tool_calls:
                         result = ToolResult(
@@ -110,6 +128,20 @@ class AgentCore:
                     else:
                         unresolved_errors[result.tool] = result.error or "Tool failed."
                     messages.append(self._tool_message(result))
+                    if result.success and isinstance(result.data, dict) and (
+                        call.name in {"start_work_protocol", "stop_work_protocol"}
+                        or (self.playlist_tools is not None and call.name == "play_playlist"
+                            and result.data.get("status") in {"confirmation_required", "not_found"})
+                    ):
+                        # Speak the handler's result directly: preserve confirmation
+                        # questions and report each completed protocol step as observed.
+                        assistant_message["tool_calls"] = raw_calls[:call_index + 1]
+                        text = result.data["message"]
+                        if unresolved_errors:
+                            text = self._failure_summary(unresolved_errors) + " " + text
+                        messages.append({"role": "assistant", "content": text})
+                        self._save_turn(messages[turn_start:])
+                        return AgentResponse(text, llm_seconds, calls_used, tuple(tool_results))
 
                 if call_limit_reached:
                     text = self._limit_summary("calls", calls_used)

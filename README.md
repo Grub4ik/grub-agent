@@ -1,6 +1,6 @@
 # Grub Agent
 
-A local voice assistant for Linux. Grub captures speech from a microphone, transcribes it with `faster-whisper`, sends the request through a small local agent using Ollama and explicitly registered tools, then prints and optionally speaks the final reply with Supertonic 3.
+A local voice assistant for Linux. Grub captures speech from a microphone, transcribes it with `faster-whisper`, sends the request through a small local agent using Ollama and explicitly registered tools, then prints and optionally speaks the final reply with Kitten TTS 2 Mini.
 
 > A modular, local-first AI voice assistant for Linux, powered by local LLMs, speech recognition, and custom tools.
 
@@ -9,7 +9,7 @@ A local voice assistant for Linux. Grub captures speech from a microphone, trans
 - Global X11 push-to-talk: hold F8 in any application to record; release it to transcribe.
 - A short rising tone plays before capture and a distinct falling tone plays after capture.
 - The start tone finishes before the microphone opens. Speak after hearing the tone.
-- The complete model reply appears in the terminal and can be spoken by Supertonic 3.
+- The complete model reply appears in the terminal and can be spoken by Kitten TTS 2 Mini. Supertonic 3 remains available as an alternative.
 - Terminal fallback remains available if global keyboard capture is unavailable.
 - `faster-whisper` is loaded once and reused for the lifetime of the process.
 - Ollama is called through its local HTTP API; conversation history is bounded by a configurable number of turns.
@@ -17,11 +17,11 @@ A local voice assistant for Linux. Grub captures speech from a microphone, trans
 - Transcription time, LLM response time, and total processing latency are displayed.
 - F8 callbacks only enqueue events. Recording coordination runs on the assistant thread, while STT and LLM work run in a worker thread.
 - A failed recording, request, sound cue, or TTS operation does not terminate the assistant loop.
-- Local Supertonic 3 is the speech engine. It runs with ONNX Runtime on CPU and does not compete with Gemma or Whisper for VRAM.
-- Supertonic voice and language mode are configurable; `M1` and language-agnostic `na` are the defaults for Russian-English mixed text.
+- Local Kitten TTS 2 Mini is the default speech engine. It runs with ONNX Runtime INT8 on CPU and does not compete with Gemma or Whisper for VRAM.
+- The default Kitten voice is `Dmitri` in Russian. Supertonic 3 remains selectable with its M1–M5/F1–F5 voices and language setting.
 - TTS reports synthesis duration, audio duration, and real-time factor in the standalone audition tool.
 - F8 can interrupt spoken playback and start a new push-to-talk recording.
-- If Supertonic, its model, or an output device is unavailable, text replies continue to work.
+- If a TTS engine, its model, or an output device is unavailable, text replies continue to work.
 - Native Ollama tool calling with JSON Schema validation and an explicit registry/executor.
 - Eleven core tools: system information, current local time, integer addition, SmartLED discovery, static RGB, rainbow, Music, Spectrum, audio-mode stop, YouTube search/open, and web search. Four fact-memory tools are registered when ChromaDB initializes.
 - `restricted` tools are denied; only explicitly allowlisted SmartLED, memory, and YouTube write tools can run.
@@ -40,7 +40,7 @@ A local voice assistant for Linux. Grub captures speech from a microphone, trans
 - A microphone accessible through PortAudio.
 - An NVIDIA GPU with compatible CUDA/cuDNN runtime libraries for GPU-based `faster-whisper` inference.
 - Internet access for the first Whisper model download. Transcription runs locally after the model is cached.
-- Supertonic 3 uses the official `supertonic` Python package and ONNX Runtime. Its model and voice styles are downloaded on first load (about 400 MB per upstream documentation) and cached locally.
+- Kitten TTS 2 Mini uses the official `kittenml` Python package with ONNX Runtime INT8 on CPU. Its model files are downloaded on first load and cached locally. Supertonic 3 is retained as an optional alternative.
 
 F8 is handled globally by `pynput` without root access. Grub targets X11; Wayland may restrict global key capture. If the listener cannot start or exits, Grub prints the error and falls back to terminal Enter controls.
 
@@ -57,9 +57,11 @@ python -m pip install -r requirements.txt
 
 ### TTS setup
 
-Grub uses the official [Supertonic Python SDK](https://github.com/supertone-oss-archive/supertonic-py), calling `TTS(model="supertonic-3", auto_download=True)`, `get_voice_style()`, and `synthesize()`. The upstream API returns a `(waveform, duration)` pair; Grub flattens the waveform to mono float samples and passes it to the existing interruptible `AudioPlayback` at the model's native 44.1 kHz sample rate. The `TTS` object and selected voice style are loaded once at startup and reused.
+Kitten is the default and uses `KittenTTS("KittenML/kitten-tts-2-mini", backend="onnx", weights="int8", device="cpu")`, then calls `generate(text, voice="Dmitri", language="ru")`. The model and selected voice resources are initialized once at startup and reused. Grub converts generated samples to mono float32 and passes them with their native 24 kHz rate to the existing interruptible `AudioPlayback`.
 
-Supertonic uses ONNX Runtime's CPU execution provider. ONNX Runtime loads the model's ONNX graphs into inference sessions and executes their operators with CPU kernels; this TTS path does not initialize CUDA or require PyTorch. The first model load downloads about 400 MB of model and voice-style files into `~/.cache/supertonic3/`; later runs are local. Text replies remain available if the package, model, or audio output cannot load.
+Supertonic remains available with `--tts-engine supertonic`. It keeps its existing ONNX CPU backend, voice styles, language selection and native 44.1 kHz output. Both engines provide mono audio to the same playback class, which retains F8 interruption and fade-out behavior. Text replies remain available if the package, model, or audio output cannot load.
+
+Kitten's language option is passed directly to its API. The selected Russian voice is used for the whole input; there is no new text normalization or per-word language switching. Markdown and links are cleaned as before. Mathematical symbols such as `+`, `=`, `>` and `±` are retained for synthesis.
 
 Choose a voice with `--voice M1` (built-in voices are `M1`–`M5` and `F1`–`F5`). Set `--tts-language ru` for Russian-specific handling, `en` for English, or `na` for the language-agnostic fallback; `na` is not a language detector and may pronounce mixed-language phrases differently from `ru`. Compare both modes with the standalone test below. Automatic language classification and perfect pronunciation of English words, IP addresses, and version numbers are not guaranteed.
 
@@ -190,9 +192,9 @@ GRUB_AUDIO_DEVICE=2 python main.py
 | `GRUB_AUDIO_DEVICE` | System default | Input device index from sounddevice |
 | `GRUB_BEEP_VOLUME` | `0.12` | Feedback cue volume from `0.0` (muted) to `1.0` |
 | `GRUB_FEEDBACK_DEVICE` | System default output | Optional sounddevice output device index |
-| `GRUB_TTS_ENGINE` | `supertonic` | TTS engine |
-| `GRUB_TTS_VOICE` | `M1` | Supertonic voice: `M1`–`M5` or `F1`–`F5` |
-| `GRUB_TTS_LANGUAGE` | `na` | Text language mode: language-agnostic fallback, `ru`, or `en` |
+| `GRUB_TTS_ENGINE` | `kitten` | TTS engine: `kitten` or `supertonic` |
+| `GRUB_TTS_VOICE` | engine-dependent | Kitten: `Dmitri`; Supertonic: `M1`–`M5` or `F1`–`F5` |
+| `GRUB_TTS_LANGUAGE` | `ru` | Text language: `ru`, `na`, or `en` |
 | `GRUB_TTS_VOLUME` | `1.0` | Speech playback volume from `0.0` to `1.0` |
 | `GRUB_PLAYBACK_DEVICE` | System default output | Optional sounddevice output device index for speech |
 
@@ -204,7 +206,7 @@ GRUB_STT_DEVICE=cpu GRUB_STT_COMPUTE_TYPE=int8 python main.py
 
 Automatic GPU memory management is not implemented. Moving STT to the CPU may increase transcription time.
 
-Supertonic synthesis runs on CPU and leaves GPU memory for Gemma and faster-whisper. TTS synthesis runs in the request worker, and playback remains on the existing interruptible audio stream. `--tts-device` accepts only `cpu` for compatibility with the current launch configuration.
+Kitten INT8 and Supertonic synthesis run on CPU and leave GPU memory for Gemma and faster-whisper. TTS synthesis runs in the request worker, and playback remains on the existing interruptible audio stream. `--tts-device` accepts only `cpu`.
 
 ### Test the Russian-English phrase
 
@@ -216,6 +218,65 @@ python tts_test.py --voice M1 --compare-languages
 
 The test synthesizes the same Russian-English technical phrase twice (`lang=na`, then `lang=ru`) and plays both clips so you can compare English words, the IP address, port, and `Python 3.12`. The program measures duration and RTF, but pronunciation quality must be judged by listening on your machine. To test one mode, use `python tts_test.py --voice M1 --language ru` (or `na` / `en`).
 
+## Rhythmbox playlists
+
+Grub supports local Rhythmbox playlists through two explicitly allowlisted write tools:
+`play_playlist(name?)` and `stop_music()`. The default playlist is **Work**. Create it in
+Rhythmbox before using the default command; Grub does not create or rename playlists.
+
+Examples:
+
+- “Включи плейлист” — play Work.
+- “Включи плейлист Basic” — play the named playlist.
+- “Останови музыку” — stop Rhythmbox playback without closing the player.
+
+Names are matched without case sensitivity and with whitespace normalized. When no
+exact match exists, Grub suggests up to three similar names and waits for your next
+reply. Say “да” for one suggestion, or give a name/number when several are listed.
+Another request cancels the pending suggestion. Similarity uses Python's
+`SequenceMatcher` with a 0.55 threshold; it does not transliterate names or guarantee
+that speech recognition will spell them correctly. Confirmation is checked from the
+actual user turn in Python, not from a model-supplied `confirmed` flag.
+
+Rhythmbox starts if needed. Selecting a different playlist replaces the current source;
+selecting an already-playing playlist does not restart it. Closing Grub leaves music
+playing.
+
+Say “включи рабочий протокол” to play Work and send the SmartLED rainbow
+preset (16000 ms). Grub uses the discovered address or searches for the strip
+if needed. Each step runs even if the other fails. Say “останови рабочий
+протокол” to stop music started by the protocol. A playlist switched through
+Grub while the protocol is active also becomes part of the protocol. Grub
+checks the player instance and playlist before stopping. MPRIS cannot distinguish
+a manual restart of the same playlist on the same player instance.
+The LED mode and cached address are left intact on stop, and no persistent TCP
+connection is kept. Work protocol state lasts only for the current Grub session.
+
+On this Mint setup the protocol also opens the user’s Hiddify desktop entry, reads
+the selected profile from Hiddify’s database in read-only mode and requires
+KarVPN Subscription. It checks for HTTPS 204 from www.gstatic.com through the
+local HTTP bridge at 127.0.0.1:10809 and checks the selected profile again before
+running ~/.local/bin/chatgpt-hiddify. A failed check skips the launch. This
+preserves the existing connection and checks availability at launch time.
+
+Requirements: Rhythmbox with its MPRIS interface enabled and `busctl` (provided by
+systemd on Linux Mint). No new Python packages are required. The adapter uses
+[the MPRIS Playlists interface](https://specifications.freedesktop.org/mpris/latest/Playlists_Interface.html)
+over the current user's D-Bus session. It reads live playlist IDs and checks
+`ActivePlaylist` / `PlaybackStatus` after sending commands. Calls use subprocess
+argument lists, with no shell, and bounded timeouts. Playlist activation can fail for
+empty playlists, missing audio files, or a disabled MPRIS plugin; reported playback
+state is not a guarantee of audible output from the speakers.
+
+To check manually, restart Grub, create Work in Rhythmbox, then try the commands above.
+Try a misspelled name, reject/confirm the suggestion, and ask an unrelated question
+before saying “да” to verify cancellation. Unit tests mock all player operations and
+do not start or stop real music:
+
+```bash
+.venv/bin/python -m unittest discover -s tests -p 'test_playlists.py' -v
+```
+
 ## Tests and syntax check
 
 ```bash
@@ -223,7 +284,7 @@ python -m compileall -q main.py grub
 python -m unittest discover -s tests -v
 ```
 
-Unit tests cover tool registration, schema validation, permission denials and per-tool write allowlisting, handler failures, native Ollama message formatting, normal replies, sequential tool calls, tool limits, SmartLED discovery with fake sockets, static and rainbow command handling with mocked subprocess, and Supertonic API behavior with stubs. The realtime Music/Spectrum capture and UDP worker are not covered by automated tests yet. Tests do not exercise physical devices, real TTS model inference/audio quality, or live network commands.
+Unit tests cover tool registration, schema validation, permission denials and per-tool write allowlisting, handler failures, native Ollama message formatting, normal replies, sequential tool calls, tool limits, SmartLED discovery with fake sockets, static and rainbow command handling with mocked subprocess, and Kitten/Supertonic TTS API behavior with stubs. The realtime Music/Spectrum capture and UDP worker are not covered by automated tests yet. Tests do not exercise physical devices, real TTS model inference/audio quality, or live network commands.
 
 ## Project structure
 
@@ -278,7 +339,8 @@ grub-agent/
 - Ollama HTTP API — local LLM chat and local embeddings.
 - ChromaDB (optional) — persistent vector storage for user facts.
 - `jsonschema` — validation of model-generated tool arguments.
-- Supertonic 3 / ONNX Runtime (optional) — local CPU speech synthesis.
+- Kitten TTS 2 Mini / ONNX Runtime — default local CPU INT8 speech synthesis.
+- Supertonic 3 / ONNX Runtime (optional) — alternative local CPU speech synthesis.
 - pynput — F8 push-to-talk when supported by the desktop session.
 
 ## Roadmap

@@ -98,6 +98,12 @@ class SmartLEDTools:
         command = f"MODE RAINBOW INTERVAL {interval}\n".encode("ascii")
         return self._send_command(command, "rainbow", {"interval": interval})
 
+    def set_work_rainbow(self) -> dict[str, Any]:
+        """Reuse a discovered address, or discover one before sending the preset."""
+        if self._ip is None and self.discover()["status"] == "not_found":
+            return {"status": "not_found"}
+        return self.set_rainbow(16000)
+
     def start_music(self, **settings: Any) -> dict[str, Any]:
         """Start system-audio-reactive Music mode in a background worker."""
         return self._audio_modes.start_music(self._require_ip(), **settings)
