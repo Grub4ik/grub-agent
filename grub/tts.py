@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import os
 import re
 import time
 import unicodedata
 from dataclasses import dataclass
+from pathlib import Path
 
 
 SUPERTONIC_MODEL_ID = "supertonic-3"
@@ -17,6 +19,7 @@ SUPPORTED_VOICES = SUPERTONIC_VOICES + KITTEN_VOICES
 SUPPORTED_DEVICES = ("cpu",)
 SUPPORTED_LANGUAGES = ("na", "ru", "en")
 SAMPLE_RATE = 24_000
+_AUDIO_TRIM_SECONDS = 0  # Kitten only. Set to 0.0 to disable.
 _AUDIO_GAP_SECONDS = 0.12
 _MAX_CHUNK_CHARS = 300
 
@@ -88,6 +91,29 @@ def split_text(text: str, max_chars: int = _MAX_CHUNK_CHARS) -> list[str]:
     return chunks
 
 
+def _kitten_directory(configured: str | Path | None) -> Path:
+    if configured is None:
+        override = os.environ.get("GRUB_KITTEN_MODEL_DIR")
+        configured = Path(override) if override else None
+    if configured is not None:
+        directory = Path(configured).expanduser().resolve()
+    else:
+        from huggingface_hub import try_to_load_from_cache
+
+        # A local installation may contain only the files for INT8 and the
+        # selected language, so a full repository snapshot is unnecessary.
+        cached_config = try_to_load_from_cache(KITTEN_MODEL_ID, "config.json")
+        if not isinstance(cached_config, str):
+            raise TTSError(
+                "Локальная модель Kitten не найдена в кэше. "
+                "Укажите каталог установленной модели через --kitten-model-dir или GRUB_KITTEN_MODEL_DIR."
+            )
+        directory = Path(cached_config).parent.resolve()
+    if not (directory / "config.json").is_file():
+        raise TTSError(f"В каталоге Kitten нет config.json: {directory}")
+    return directory
+
+
 class SpeechSynthesizer:
     """Load the selected local CPU TTS model once and reuse it for replies."""
 
@@ -97,6 +123,8 @@ class SpeechSynthesizer:
         device: str = "cpu",
         engine: str = "kitten",
         language: str = "ru",
+        *,
+        kitten_model_dir: str | Path | None = None,
     ) -> None:
         if engine not in SUPPORTED_ENGINES:
             raise ValueError(f"Unsupported TTS engine {engine!r}; choose from {SUPPORTED_ENGINES}.")
@@ -116,6 +144,7 @@ class SpeechSynthesizer:
         self.voice = voice
         self.device = device
         self.language = language
+        self.kitten_model_dir = kitten_model_dir
         self.MODEL_ID = KITTEN_MODEL_ID if engine == "kitten" else SUPERTONIC_MODEL_ID
         self._model = None
         self._voice_style = None
@@ -136,19 +165,22 @@ class SpeechSynthesizer:
             raise TTSError(f"{package} is not installed. Install project requirements.") from exc
         try:
             if self.engine == "kitten":
-                model = KittenTTS(self.MODEL_ID, backend="onnx", weights="int8", device="cpu")
+                directory = _kitten_directory(self.kitten_model_dir)
+                model = KittenTTS(str(directory), backend="onnx", weights="int8", device="cpu")
                 # Kitten initializes these lazily. Touch them here so startup
                 # includes model/session and selected-language voice setup.
                 model._session(self.language)
                 _, voice_key = model.resolve_voice(self.voice, self.language)
                 model._pack(self.language, voice_key)
                 model.phonemize("Проверка загрузки модели.", language=self.language)
-                sample_rate = 24_000
+                sample_rate = int(model.sample_rate)
                 voice_style = None
             else:
                 model = TTS(model=self.MODEL_ID, auto_download=True)
                 voice_style = model.get_voice_style(voice_name=self.voice)
                 sample_rate = int(getattr(model, "sample_rate", 44_100))
+        except TTSError:
+            raise
         except Exception as exc:
             raise TTSError(f"Could not load {self.engine} TTS model {self.MODEL_ID}: {exc}") from exc
 
@@ -168,6 +200,7 @@ class SpeechSynthesizer:
         np = __import__("numpy")
         started = time.perf_counter()
         outputs = []
+        trim_samples = int(self._sample_rate * _AUDIO_TRIM_SECONDS) if self.engine == "kitten" else 0
         try:
             for index, chunk in enumerate(chunks):
                 if self.engine == "kitten":
@@ -182,6 +215,8 @@ class SpeechSynthesizer:
                         total_steps=8,
                     )
                 audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+                if 0 < trim_samples < audio.size:
+                    audio = audio[trim_samples:]
                 if audio.size:
                     outputs.append(audio)
                 if index + 1 < len(chunks):

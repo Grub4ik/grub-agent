@@ -38,7 +38,7 @@ def main() -> int:
         return 2
 
     try:
-        synthesizer = SpeechSynthesizer(voice=args.voice, language=args.language)
+        synthesizer = SpeechSynthesizer(voice=args.voice, language=args.language, engine="supertonic")
         loaded = synthesizer.load()
         print(f"{synthesizer.engine} {synthesizer.MODEL_ID} loaded in {loaded:.2f}s.")
         languages = ("na", "ru") if args.compare_languages else (args.language,)

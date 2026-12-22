@@ -10,7 +10,7 @@ import sys
 
 from grub.agent import AgentCore, ToolExecutor, ToolRegistry
 from grub.audio import AudioCapture, AudioError
-from grub.assistant import SYSTEM_PROMPT, VoiceAssistant
+from grub.assistant import STREAM_SYSTEM_PROMPT, SYSTEM_PROMPT, VoiceAssistant
 from grub.feedback import FeedbackManager
 from grub.llm import OllamaClient, OllamaError
 from grub.memory import FactMemory, MemoryError
@@ -70,9 +70,15 @@ def _choice_env(name: str, choices: tuple[str, ...], default: str | None) -> str
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Local Grub voice assistant")
     parser.add_argument("--no-tts", action="store_true", help="disable speech synthesis")
-    parser.add_argument(
+    parser.add_argument("--kitten-model-dir", help="directory containing the installed Kitten model")
+    speech_mode = parser.add_mutually_exclusive_group()
+    speech_mode.add_argument(
         "--parallel-speech", action="store_true",
         help="experimentally synthesize the next sentence during playback",
+    )
+    speech_mode.add_argument(
+        "--stream-speech", action="store_true",
+        help="experimentally speak streaming replies in tool-free conversation mode",
     )
     parser.add_argument(
         "--voice",
@@ -149,7 +155,7 @@ def main() -> int:
         llm = OllamaClient(
             model=os.environ.get("GRUB_MODEL", "gemma4:12b"),
             base_url=os.environ.get("GRUB_OLLAMA_URL", "http://localhost:11434"),
-            system_prompt=SYSTEM_PROMPT,
+            system_prompt=STREAM_SYSTEM_PROMPT if args.stream_speech else SYSTEM_PROMPT,
             history_turns=_int_env("GRUB_HISTORY_TURNS", 10, 1, 50),
             timeout=float(os.environ.get("GRUB_OLLAMA_TIMEOUT", "120")),
             keep_alive=os.environ.get("GRUB_OLLAMA_KEEP_ALIVE", "10m"),
@@ -351,12 +357,14 @@ def main() -> int:
             voice=args.voice,
             device=args.tts_device,
             language=args.tts_language,
+            kitten_model_dir=args.kitten_model_dir,
         )
         playback = AudioPlayback(device=playback_device, volume=tts_volume)
         try:
             VoiceAssistant(
                 audio, stt, llm, agent, feedback, tts, playback,
                 parallel_speech=args.parallel_speech,
+                stream_speech=args.stream_speech,
             ).run()
         finally:
             smartled.close()

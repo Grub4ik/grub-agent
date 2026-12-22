@@ -14,10 +14,17 @@ from .audio import AudioCapture, AudioError, Recording
 from .feedback import FeedbackManager
 from .llm import OllamaClient, OllamaError
 from .parallel_speech import speak_in_parallel
+from .stream_speech import StreamSpeechRequest
 from .playback import AudioPlayback, PlaybackError
 from .stt import STTError, WhisperSTT
 from .tts import SpeechSynthesizer, TTSError
 
+
+STREAM_SYSTEM_PROMPT = (
+    "You are Grub, a local voice assistant. Respond in the user's language "
+    "with concise spoken prose. Tools are unavailable in this mode. "
+    "Do not claim to have performed actions or looked up information."
+)
 
 SYSTEM_PROMPT = (
     "You are Grub, a local AI voice assistant running on Linux. You are helpful, "
@@ -90,6 +97,7 @@ class VoiceAssistant:
         playback: AudioPlayback | None = None,
         *,
         parallel_speech: bool = False,
+        stream_speech: bool = False,
     ) -> None:
         self.audio = audio
         self.stt = stt
@@ -99,6 +107,8 @@ class VoiceAssistant:
         self.tts = tts
         self.playback = playback or AudioPlayback()
         self.parallel_speech = parallel_speech
+        self.stream_speech = stream_speech
+        self._stream_history: list[dict[str, str]] = []
         self._speech_cancel: threading.Event | None = None
 
         self._state = AssistantState.IDLE
@@ -201,7 +211,11 @@ class VoiceAssistant:
             if self._state is AssistantState.IDLE:
                 self._accepted_f8_press = True
                 self._events.put(("pressed", None))
-            elif self._state is AssistantState.SPEAKING:
+            elif self._state is AssistantState.SPEAKING or (
+                self.stream_speech and self._speech_cancel is not None
+            ):
+                if self.stream_speech and self._speech_cancel is not None:
+                    self._speech_cancel.set()
                 self._accepted_f8_press = True
                 self._events.put(("interrupt_speech", None))
 
@@ -224,7 +238,7 @@ class VoiceAssistant:
             except queue.Empty:
                 if self._listener is None or not self._listener.is_alive():
                     self._abort_recording("keyboard listener exited")
-                    if self.parallel_speech:
+                    if self.parallel_speech or self.stream_speech:
                         self._stop_speech()
                     self._wait_for_worker()
                     return False
@@ -308,7 +322,9 @@ class VoiceAssistant:
         print("[GRUB] Ready. Hold F8 to speak.")
 
     def _interrupt_speech(self) -> None:
-        if self.state is not AssistantState.SPEAKING or self._pending_speech_interrupt:
+        if self._pending_speech_interrupt or (
+            self.state is not AssistantState.SPEAKING and not self.stream_speech
+        ):
             return
         self._pending_speech_interrupt = True
         print("[AUDIO] Speech interrupted; preparing to listen.")
@@ -367,9 +383,10 @@ class VoiceAssistant:
                 self._recover_to_idle()
                 continue
 
+            released_at = time.perf_counter()
             self._set_state(AssistantState.PROCESSING)
             try:
-                self.process_recording(recording)
+                self.process_recording(recording, released_at=released_at)
             except Exception as exc:
                 self._set_state(AssistantState.ERROR)
                 print(f"[ERROR] Request failed: {exc}", file=sys.stderr)
@@ -393,6 +410,19 @@ class VoiceAssistant:
 
     def process_recording(self, recording: Recording, *, released_at: float | None = None) -> None:
         request_started = time.perf_counter()
+        if self.stream_speech:
+            request = StreamSpeechRequest(request_started if released_at is None else released_at)
+            with self._state_lock:
+                if self._speech_cancel is not None:
+                    raise RuntimeError("A streaming speech request is already running.")
+                self._speech_cancel = request.cancel
+            try:
+                self._process_stream_recording(recording, request)
+            finally:
+                with self._state_lock:
+                    self._speech_cancel = None
+            return
+
         text, stt_time = self.stt.transcribe(recording.samples)
         if not text.strip():
             print("[STT] No speech recognized; empty request ignored.")
@@ -421,6 +451,38 @@ class VoiceAssistant:
                 self._speak_fragments(answer, released_at if released_at is not None else request_started)
             else:
                 self._speak(answer)
+
+    def _process_stream_recording(self, recording: Recording, request: StreamSpeechRequest) -> None:
+        try:
+            text, stt_time = self.stt.transcribe(recording.samples)
+            request.mark("stt_done")
+            if request.cancel.is_set():
+                return
+            if not text.strip():
+                print("[STT] No speech recognized; empty request ignored.")
+                return
+            print(f"[STT] {text}\n[STT] Time: {stt_time:.2f}s")
+            user = {"role": "user", "content": text}
+            print("[GRUB] ", end="", flush=True)
+            try:
+                answer = request.run(
+                    self.llm, [*self._stream_history, user], self.tts, self.playback,
+                    on_text=lambda fragment: print(fragment, end="", flush=True),
+                    on_playback_started=lambda: self._set_state(AssistantState.SPEAKING),
+                )
+            finally:
+                print(flush=True)
+            if answer and answer.strip() and not request.cancel.is_set():
+                self._stream_history.extend((user, {"role": "assistant", "content": answer}))
+                self._stream_history = self._stream_history[-2 * self.llm.history_turns:]
+        finally:
+            timings = request.timings()
+            stages = ("stt_done", "first_text", "first_sentence", "first_audio", "first_output", "llm_done")
+            fields = [
+                f"{stage}={timings[stage]:.3f}s" if stage in timings else f"{stage}=—"
+                for stage in stages
+            ]
+            print("[STREAM] " + " | ".join(fields))
 
     def _speak_fragments(self, answer: str, started_at: float) -> None:
         cancel = threading.Event()

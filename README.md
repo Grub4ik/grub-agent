@@ -40,7 +40,7 @@ A local voice assistant for Linux. Grub captures speech from a microphone, trans
 - A microphone accessible through PortAudio.
 - An NVIDIA GPU with compatible CUDA/cuDNN runtime libraries for GPU-based `faster-whisper` inference.
 - Internet access for the first Whisper model download. Transcription runs locally after the model is cached.
-- Kitten TTS 2 Mini uses the official `kittenml` Python package with ONNX Runtime INT8 on CPU. Its model files are downloaded on first load and cached locally. Supertonic 3 is retained as an optional alternative.
+- Kitten TTS 2 Mini uses the official `kittenml` Python package with ONNX Runtime INT8 on CPU. Install the model files separately before first use. Grub only reads local Kitten weights. Supertonic 3 is retained as an optional alternative.
 
 F8 is handled globally by `pynput` without root access. Grub targets X11; Wayland may restrict global key capture. If the listener cannot start or exits, Grub prints the error and falls back to terminal Enter controls.
 
@@ -57,7 +57,23 @@ python -m pip install -r requirements.txt
 
 ### TTS setup
 
-Kitten is the default and uses `KittenTTS("KittenML/kitten-tts-2-mini", backend="onnx", weights="int8", device="cpu")`, then calls `generate(text, voice="Dmitri", language="ru")`. The model and selected voice resources are initialized once at startup and reused. Grub converts generated samples to mono float32 and passes them with their native 24 kHz rate to the existing interruptible `AudioPlayback`.
+Run `python main.py --stream-speech` for experimental tool-free dialogue.
+Ollama streams text while the assistant synthesizes and plays ready phrases.
+This mode keeps its own in-memory conversation history. Use
+`--parallel-speech` to keep tools available and overlap synthesis and playback
+after the complete reply. Run without either flag for sequential speech.
+
+The `[STREAM]` line reports time from releasing F8 to transcription completion,
+first text, first phrase, first synthesized audio, first output block, and the
+Ollama completion packet. The first output block measures submission to the
+audio stream. Press F8 to cancel a streaming reply. A pending network read or
+synthesis call must finish before the next request starts.
+
+Kitten is the default. Grub opens the installed model directory with ONNX CPU INT8 and calls `generate(text, voice="Dmitri", language="ru")`. Model and voice resources are initialized once and reused. Samples play at 24 kHz.
+
+By default Grub resolves the installed `KittenML/kitten-tts-2-mini` snapshot from the Hugging Face cache with local-only lookup. Set `GRUB_KITTEN_MODEL_DIR` or pass `--kitten-model-dir /path/to/kitten-mini` to select a local directory containing the model config, vocabulary, INT8 weights and voice data. The CLI flag takes precedence. A missing or incomplete model disables speech with a startup error message.
+
+With Whisper already cached and the Gemma model installed in local Ollama, all three speech modes can run offline. Grub connects directly to the configured Ollama URL. Web and YouTube search still use the existing network and proxy settings and report failures when unavailable.
 
 Supertonic remains available with `--tts-engine supertonic`. It keeps its existing ONNX CPU backend, voice styles, language selection and native 44.1 kHz output. Both engines provide mono audio to the same playback class, which retains F8 interruption and fade-out behavior. Text replies remain available if the package, model, or audio output cannot load.
 
@@ -195,6 +211,7 @@ GRUB_AUDIO_DEVICE=2 python main.py
 | `GRUB_TTS_ENGINE` | `kitten` | TTS engine: `kitten` or `supertonic` |
 | `GRUB_TTS_VOICE` | engine-dependent | Kitten: `Dmitri`; Supertonic: `M1`–`M5` or `F1`–`F5` |
 | `GRUB_TTS_LANGUAGE` | `ru` | Text language: `ru`, `na`, or `en` |
+| `GRUB_KITTEN_MODEL_DIR` | Cached local snapshot | Directory containing the installed Kitten model files |
 | `GRUB_TTS_VOLUME` | `1.0` | Speech playback volume from `0.0` to `1.0` |
 | `GRUB_PLAYBACK_DEVICE` | System default output | Optional sounddevice output device index for speech |
 
@@ -210,7 +227,7 @@ Kitten INT8 and Supertonic synthesis run on CPU and leave GPU memory for Gemma a
 
 ### Test the Russian-English phrase
 
-This standalone audition needs no Ollama, Whisper, or microphone. It downloads the model on first use, synthesizes and plays the phrase, and prints synthesis time, audio duration, and RTF (synthesis seconds divided by generated audio seconds):
+This standalone Supertonic audition needs no Ollama, Whisper, or microphone. Supertonic can download its own model on first use. The audition prints synthesis time, audio duration, and RTF (synthesis seconds divided by generated audio seconds):
 
 ```bash
 python tts_test.py --voice M1 --compare-languages

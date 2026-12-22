@@ -5,6 +5,8 @@ from __future__ import annotations
 import http.client
 import json
 import time
+from collections.abc import Iterator
+from contextlib import closing
 from urllib.parse import urlsplit
 from typing import Any
 
@@ -37,6 +39,7 @@ class OllamaClient:
         self._prefix = parsed.path.rstrip("/")
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
         connection_class = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
+        self._stream_connection_class = connection_class
         self._connection = connection_class(parsed.hostname, port, timeout=timeout)
         self._history: list[dict[str, Any]] = []
 
@@ -113,6 +116,62 @@ class OllamaClient:
         if not isinstance(message, dict):
             raise OllamaError("Ollama вернула ответ без корректного message.")
         return message, elapsed
+
+    def chat_messages_stream(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield Ollama NDJSON objects, including the final done packet.
+
+        Close the generator if you stop consuming before completion.
+        """
+        request_messages = list(messages)
+        if self.system_prompt:
+            request_messages.insert(0, {"role": "system", "content": self.system_prompt})
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": request_messages,
+            "stream": True,
+            "think": False,
+            "keep_alive": self.keep_alive,
+        }
+        if tools is not None:
+            payload["tools"] = tools
+
+        # Each stream owns its connection, including when its caller stops early.
+        try:
+            with closing(self._stream_connection_class(
+                self._connection.host, self._connection.port, timeout=self.timeout,
+            )) as connection:
+                connection.request(
+                    "POST", self._prefix + "/api/chat",
+                    body=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                )
+                with closing(connection.getresponse()) as response:
+                    if response.status >= 400:
+                        detail = response.read().decode("utf-8", errors="replace")
+                        raise OllamaError(f"HTTP {response.status}: {detail}")
+                    for line in response:
+                        if not line.strip():
+                            continue
+                        try:
+                            packet = json.loads(line.decode("utf-8"))
+                        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                            raise OllamaError("Ollama вернула некорректную строку NDJSON.") from exc
+                        if not isinstance(packet, dict):
+                            raise OllamaError("Ollama вернула строку NDJSON без JSON-объекта.")
+                        if packet.get("error"):
+                            raise OllamaError(str(packet["error"]))
+                        if packet.get("done") is True:
+                            break
+                        yield packet
+                    else:
+                        raise OllamaError("Поток Ollama закрылся до done=true.")
+        except (OSError, http.client.HTTPException) as exc:
+            raise OllamaError(f"Ошибка чтения потока Ollama: {exc}") from exc
+        yield packet
 
     def close(self) -> None:
         self._connection.close()

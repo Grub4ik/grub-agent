@@ -153,7 +153,7 @@ def web_search(query: str) -> dict[str, Any]:
     except HTTPError as exc:
         raise RuntimeError(f"Web search returned HTTP {exc.code}.") from exc
     except (URLError, TimeoutError, OSError) as exc:
-        raise RuntimeError(f"Web search failed: {exc}") from exc
+        raise RuntimeError("Веб-поиск недоступен. Проверьте интернет или прокси.") from exc
 
     if len(html_bytes) > _MAX_RESPONSE_BYTES:
         raise RuntimeError("Web search response exceeded the 1 MB safety limit.")

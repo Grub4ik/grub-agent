@@ -179,22 +179,25 @@ def play_youtube_video(query: str) -> dict[str, str]:
     if not _search_tokens(query):
         raise ValueError("YouTube search query must contain a title, artist, or topic.")
 
-    errors: list[str] = []
+    search_failed = False
     video: dict[str, str] | None = None
     try:
         video = _search_youtube_ytdlp(query)
-    except Exception as exc:
-        errors.append(str(exc))
+    except (RuntimeError, OSError):
+        search_failed = True
 
     if video is None:
         try:
             video = _search_youtube_web(query)
-        except Exception as exc:
-            errors.append(f"DuckDuckGo search failed: {exc}")
+        except (RuntimeError, OSError):
+            search_failed = True
 
     if video is None:
-        if errors:
-            raise RuntimeError("No matching YouTube video could be found. " + "; ".join(errors))
+        if search_failed:
+            raise RuntimeError(
+                "Поиск YouTube недоступен или не вернул подходящего видео. "
+                "Если интернет или прокси недоступны, повторите после восстановления связи."
+            )
         raise RuntimeError("No matching YouTube video was found.")
 
     url = f"https://www.youtube.com/watch?v={video['id']}"
