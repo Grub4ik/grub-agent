@@ -98,6 +98,7 @@ class VoiceAssistant:
         *,
         parallel_speech: bool = False,
         stream_speech: bool = False,
+        agent_speech: bool = False,
     ) -> None:
         self.audio = audio
         self.stt = stt
@@ -108,6 +109,7 @@ class VoiceAssistant:
         self.playback = playback or AudioPlayback()
         self.parallel_speech = parallel_speech
         self.stream_speech = stream_speech
+        self.agent_speech = agent_speech
         self._stream_history: list[dict[str, str]] = []
         self._speech_cancel: threading.Event | None = None
 
@@ -212,9 +214,9 @@ class VoiceAssistant:
                 self._accepted_f8_press = True
                 self._events.put(("pressed", None))
             elif self._state is AssistantState.SPEAKING or (
-                self.stream_speech and self._speech_cancel is not None
+                (self.stream_speech or self.agent_speech) and self._speech_cancel is not None
             ):
-                if self.stream_speech and self._speech_cancel is not None:
+                if (self.stream_speech or self.agent_speech) and self._speech_cancel is not None:
                     self._speech_cancel.set()
                 self._accepted_f8_press = True
                 self._events.put(("interrupt_speech", None))
@@ -238,7 +240,7 @@ class VoiceAssistant:
             except queue.Empty:
                 if self._listener is None or not self._listener.is_alive():
                     self._abort_recording("keyboard listener exited")
-                    if self.parallel_speech or self.stream_speech:
+                    if self.parallel_speech or self.stream_speech or self.agent_speech:
                         self._stop_speech()
                     self._wait_for_worker()
                     return False
@@ -323,7 +325,7 @@ class VoiceAssistant:
 
     def _interrupt_speech(self) -> None:
         if self._pending_speech_interrupt or (
-            self.state is not AssistantState.SPEAKING and not self.stream_speech
+            self.state is not AssistantState.SPEAKING and not (self.stream_speech or self.agent_speech)
         ):
             return
         self._pending_speech_interrupt = True
@@ -410,7 +412,7 @@ class VoiceAssistant:
 
     def process_recording(self, recording: Recording, *, released_at: float | None = None) -> None:
         request_started = time.perf_counter()
-        if self.stream_speech:
+        if self.stream_speech or self.agent_speech:
             request = StreamSpeechRequest(request_started if released_at is None else released_at)
             with self._state_lock:
                 if self._speech_cancel is not None:
@@ -464,15 +466,20 @@ class VoiceAssistant:
             print(f"[STT] {text}\n[STT] Time: {stt_time:.2f}s")
             user = {"role": "user", "content": text}
             print("[GRUB] ", end="", flush=True)
+            def final_text() -> str:
+                response = self.agent.run(text)
+                return response.text or ""
+
             try:
                 answer = request.run(
                     self.llm, [*self._stream_history, user], self.tts, self.playback,
                     on_text=lambda fragment: print(fragment, end="", flush=True),
                     on_playback_started=lambda: self._set_state(AssistantState.SPEAKING),
+                    final_text=final_text if self.agent_speech else None,
                 )
             finally:
                 print(flush=True)
-            if answer and answer.strip() and not request.cancel.is_set():
+            if not self.agent_speech and answer and answer.strip() and not request.cancel.is_set():
                 self._stream_history.extend((user, {"role": "assistant", "content": answer}))
                 self._stream_history = self._stream_history[-2 * self.llm.history_turns:]
         finally:

@@ -19,7 +19,7 @@ SUPPORTED_VOICES = SUPERTONIC_VOICES + KITTEN_VOICES
 SUPPORTED_DEVICES = ("cpu",)
 SUPPORTED_LANGUAGES = ("na", "ru", "en")
 SAMPLE_RATE = 24_000
-_AUDIO_TRIM_SECONDS = 0  # Kitten only. Set to 0.0 to disable.
+_AUDIO_TRIM_SECONDS = 0.0  # cap10 limits start-token duration inside the ONNX graph.
 _AUDIO_GAP_SECONDS = 0.12
 _MAX_CHUNK_CHARS = 300
 
@@ -98,17 +98,7 @@ def _kitten_directory(configured: str | Path | None) -> Path:
     if configured is not None:
         directory = Path(configured).expanduser().resolve()
     else:
-        from huggingface_hub import try_to_load_from_cache
-
-        # A local installation may contain only the files for INT8 and the
-        # selected language, so a full repository snapshot is unnecessary.
-        cached_config = try_to_load_from_cache(KITTEN_MODEL_ID, "config.json")
-        if not isinstance(cached_config, str):
-            raise TTSError(
-                "Локальная модель Kitten не найдена в кэше. "
-                "Укажите каталог установленной модели через --kitten-model-dir или GRUB_KITTEN_MODEL_DIR."
-            )
-        directory = Path(cached_config).parent.resolve()
+        directory = Path.home() / ".local/share/grub-agent/models/kitten-mini-cap10"
     if not (directory / "config.json").is_file():
         raise TTSError(f"В каталоге Kitten нет config.json: {directory}")
     return directory

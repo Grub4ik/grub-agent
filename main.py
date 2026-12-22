@@ -72,6 +72,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-tts", action="store_true", help="disable speech synthesis")
     parser.add_argument("--kitten-model-dir", help="directory containing the installed Kitten model")
     speech_mode = parser.add_mutually_exclusive_group()
+    speech_mode.add_argument("--sequential-speech", action="store_true", help="synthesize the whole reply before playback")
     speech_mode.add_argument(
         "--parallel-speech", action="store_true",
         help="experimentally synthesize the next sentence during playback",
@@ -365,6 +366,7 @@ def main() -> int:
                 audio, stt, llm, agent, feedback, tts, playback,
                 parallel_speech=args.parallel_speech,
                 stream_speech=args.stream_speech,
+                agent_speech=not (args.stream_speech or args.parallel_speech or args.sequential_speech),
             ).run()
         finally:
             smartled.close()

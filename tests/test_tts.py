@@ -72,7 +72,7 @@ class SpeechSynthesizerTests(unittest.TestCase):
             synthesizer = SpeechSynthesizer(kitten_model_dir=model_dir)
             with patch.dict(sys.modules, {"kittenml": types.SimpleNamespace(KittenTTS=Mock(return_value=model))}):
                 synthesizer.load()
-            with patch("grub.tts.split_text", return_value=["Первый.", "Второй."]):
+            with patch("grub.tts.split_text", return_value=["Первый.", "Второй."]), patch("grub.tts._AUDIO_TRIM_SECONDS", 0.25):
                 audio = synthesizer.synthesize(PHRASE)
 
         self.assertEqual(audio.sample_rate, 16_000)
@@ -98,15 +98,13 @@ class SpeechSynthesizerTests(unittest.TestCase):
                 synthesizer._model.generate.return_value = samples
                 np.testing.assert_array_equal(synthesizer.synthesize(PHRASE).samples, samples)
 
-    def test_default_cache_lookup_never_downloads(self):
+    def test_default_uses_permanent_cap10_directory(self):
         from grub.tts import _kitten_directory
 
-        with tempfile.TemporaryDirectory() as model_dir:
-            Path(model_dir, "config.json").write_text("{}")
-            with patch.dict("os.environ", {"GRUB_KITTEN_MODEL_DIR": ""}):
-                with patch("huggingface_hub.try_to_load_from_cache", return_value=str(Path(model_dir, "config.json"))) as lookup:
-                    self.assertEqual(_kitten_directory(None), Path(model_dir).resolve())
-                lookup.assert_called_once_with("KittenML/kitten-tts-2-mini", "config.json")
+        with patch.dict("os.environ", {"GRUB_KITTEN_MODEL_DIR": ""}):
+            with patch("pathlib.Path.is_file", return_value=True):
+                directory = _kitten_directory(None)
+        self.assertEqual(directory, Path.home() / ".local/share/grub-agent/models/kitten-mini-cap10")
 
     def test_model_path_override_does_not_fall_back_to_hub(self):
         from grub.tts import _kitten_directory

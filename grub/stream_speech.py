@@ -66,6 +66,7 @@ class StreamSpeechRequest:
         *,
         on_text: Callable[[str], None],
         on_playback_started: Callable[[], None] | None = None,
+        final_text: Callable[[], str] | None = None,
     ) -> str | None:
         """Return a complete turn, or None if cancelled; join before reusing TTS."""
         parts: list[str] = []
@@ -79,6 +80,17 @@ class StreamSpeechRequest:
 
         def generate() -> None:
             chunker = SentenceChunker()
+            if final_text is not None:
+                text = final_text()
+                self.mark("llm_done")
+                if text and not self.cancel.is_set():
+                    self.mark("first_text")
+                    parts.append(text)
+                    on_text(text)
+                    publish(chunker.feed(text))
+                    publish(chunker.flush())
+                self._put(self.text_queue, _END)
+                return
             # The producer owns the generator, including close after a blocked
             # read returns. F8 only sets an Event from the coordinator.
             with closing(llm.chat_messages_stream(messages)) as stream:

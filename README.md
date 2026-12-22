@@ -57,21 +57,44 @@ python -m pip install -r requirements.txt
 
 ### TTS setup
 
-Run `python main.py --stream-speech` for experimental tool-free dialogue.
-Ollama streams text while the assistant synthesizes and plays ready phrases.
-This mode keeps its own in-memory conversation history. Use
-`--parallel-speech` to keep tools available and overlap synthesis and playback
-after the complete reply. Run without either flag for sequential speech.
+Run `python main.py` for the default three-stage speech pipeline with AgentCore
+and tools. AgentCore completes tool validation and its final reply before the
+sentence chunks are released to the TTS and playback queues. The queue capacities
+are three text fragments and one audio fragment.
 
-The `[STREAM]` line reports time from releasing F8 to transcription completion,
-first text, first phrase, first synthesized audio, first output block, and the
-Ollama completion packet. The first output block measures submission to the
-audio stream. Press F8 to cancel a streaming reply. A pending network read or
-synthesis call must finish before the next request starts.
+Use `--stream-speech` for early token streaming in tool-free conversation,
+`--parallel-speech` for the earlier sentence playback mode with AgentCore, or
+`--sequential-speech` for whole-answer synthesis and playback.
+
+F8 cancels the current speech request. An in-flight network read, tool call,
+Whisper transcription or Kitten synthesis must return before Grub accepts the
+next request. Already performed tool actions are preserved. No new TTS instance
+is created between requests.
 
 Kitten is the default. Grub opens the installed model directory with ONNX CPU INT8 and calls `generate(text, voice="Dmitri", language="ru")`. Model and voice resources are initialized once and reused. Samples play at 24 kHz.
 
-By default Grub resolves the installed `KittenML/kitten-tts-2-mini` snapshot from the Hugging Face cache with local-only lookup. Set `GRUB_KITTEN_MODEL_DIR` or pass `--kitten-model-dir /path/to/kitten-mini` to select a local directory containing the model config, vocabulary, INT8 weights and voice data. The CLI flag takes precedence. A missing or incomplete model disables speech with a startup error message.
+The permanent local model directory is
+`~/.local/share/grub-agent/models/kitten-mini-cap10`.
+Set `GRUB_KITTEN_MODEL_DIR` or pass `--kitten-model-dir PATH` to override it.
+All model loading is local. Missing files produce a startup error for TTS.
+The original model files remain in their previous location.
+
+The cap10 ONNX patch from [Kitten issue #196](https://github.com/KittenML/KittenTTS/issues/196)
+limits the start token to 10 frames (250 ms at 24 kHz) before alignment.
+It leaves the remaining predicted token durations unchanged. Fixed waveform
+trimming is disabled (`_AUDIO_TRIM_SECONDS = 0.0`).
+
+To reproduce the patch using an environment that already has `onnx` and `numpy`:
+
+```bash
+python scripts/patch_kitten_cap10.py original.onnx separate-cap10.onnx
+```
+
+The script verifies the expected graph structure, inserts Slice/Min/Concat
+after the duration Clip, rewires both alignment and duration consumers, and
+runs the full ONNX checker. It refuses to overwrite an existing destination.
+Keep the matching config, vocabulary and Russian voice pack beside the patched
+file under its original model filename. Weights belong outside Git.
 
 With Whisper already cached and the Gemma model installed in local Ollama, all three speech modes can run offline. Grub connects directly to the configured Ollama URL. Web and YouTube search still use the existing network and proxy settings and report failures when unavailable.
 
@@ -211,7 +234,7 @@ GRUB_AUDIO_DEVICE=2 python main.py
 | `GRUB_TTS_ENGINE` | `kitten` | TTS engine: `kitten` or `supertonic` |
 | `GRUB_TTS_VOICE` | engine-dependent | Kitten: `Dmitri`; Supertonic: `M1`–`M5` or `F1`–`F5` |
 | `GRUB_TTS_LANGUAGE` | `ru` | Text language: `ru`, `na`, or `en` |
-| `GRUB_KITTEN_MODEL_DIR` | Cached local snapshot | Directory containing the installed Kitten model files |
+| `GRUB_KITTEN_MODEL_DIR` | Permanent cap10 directory | Directory containing the installed Kitten model files |
 | `GRUB_TTS_VOLUME` | `1.0` | Speech playback volume from `0.0` to `1.0` |
 | `GRUB_PLAYBACK_DEVICE` | System default output | Optional sounddevice output device index for speech |
 
@@ -223,7 +246,7 @@ GRUB_STT_DEVICE=cpu GRUB_STT_COMPUTE_TYPE=int8 python main.py
 
 Automatic GPU memory management is not implemented. Moving STT to the CPU may increase transcription time.
 
-Kitten INT8 and Supertonic synthesis run on CPU and leave GPU memory for Gemma and faster-whisper. TTS synthesis runs in the request worker, and playback remains on the existing interruptible audio stream. `--tts-device` accepts only `cpu`.
+Kitten INT8 and Supertonic synthesis run on CPU and leave GPU memory for Gemma and faster-whisper. The default mode uses separate agent, TTS and playback workers with the existing interruptible audio stream. `--tts-device` accepts only `cpu`.
 
 ### Test the Russian-English phrase
 
