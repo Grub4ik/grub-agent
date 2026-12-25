@@ -1,4 +1,4 @@
-"""Local CPU text-to-speech using Kitten TTS 2 Mini or Supertonic 3."""
+"""Local CPU text-to-speech using the installed Kitten TTS 2 Mini INT8 model."""
 
 from __future__ import annotations
 
@@ -10,17 +10,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
-SUPERTONIC_MODEL_ID = "supertonic-3"
 KITTEN_MODEL_ID = "KittenML/kitten-tts-2-mini"
-SUPPORTED_ENGINES = ("kitten", "supertonic")
-SUPERTONIC_VOICES = ("M1", "M2", "M3", "M4", "M5", "F1", "F2", "F3", "F4", "F5")
 KITTEN_VOICES = ("Dmitri",)
-SUPPORTED_VOICES = SUPERTONIC_VOICES + KITTEN_VOICES
+SUPPORTED_VOICES = KITTEN_VOICES
 SUPPORTED_DEVICES = ("cpu",)
-SUPPORTED_LANGUAGES = ("na", "ru", "en")
+SUPPORTED_LANGUAGES = ("ru", "en")
 SAMPLE_RATE = 24_000
-_AUDIO_TRIM_SECONDS = 0.0  # cap10 limits start-token duration inside the ONNX graph.
-_AUDIO_GAP_SECONDS = 0.12
+AUDIO_GAP_SECONDS = 0.060  # Only artificial silence; cap10 and natural speech are untouched.
 _MAX_CHUNK_CHARS = 300
 
 
@@ -39,10 +35,29 @@ class SynthesizedAudio:
         return len(self.samples) / self.sample_rate
 
 
+def prepend_pause(audio: SynthesizedAudio) -> SynthesizedAudio:
+    """One gap before a subsequent queued fragment; no speech is trimmed."""
+    if AUDIO_GAP_SECONDS <= 0:
+        return audio
+    import numpy as np
+    gap = np.zeros(int(audio.sample_rate * AUDIO_GAP_SECONDS), dtype=np.float32)
+    return SynthesizedAudio(
+        np.concatenate((gap, np.asarray(audio.samples, dtype=np.float32).reshape(-1))),
+        audio.sample_rate, audio.synthesis_seconds,
+    )
+
+
 def clean_for_speech(text: str) -> str:
     """Remove Markdown and control/symbol characters while retaining words."""
     text = re.sub(r"```.*?```", " ", text, flags=re.DOTALL)
     text = re.sub(r"`([^`]+)`", r"\1", text)
+    # Strip paired formula delimiters, not currency ($50) or shell names ($HOME).
+    text = re.sub(r"\$\$(.+?)\$\$", r"\1", text, flags=re.DOTALL)
+    text = re.sub(r"(?<![\\$])\$(?![\s$])(.+?)(?<!\s)\$(?![\w$])", r"\1", text, flags=re.DOTALL)
+    text = re.sub(r"\\\((.*?)\\\)|\\\[(.*?)\\\]", lambda match: match[1] or match[2] or "", text, flags=re.DOTALL)
+    # A small presentation cleanup, not a general TeX/math normalizer.
+    # Do not interpret a path such as C:\rightarrow as a formula command.
+    text = re.sub(r"(?<![\w:\\])\\(?:longrightarrow|rightarrow)\b|→", ", затем ", text)
     text = re.sub(r"!?\[([^\]]+)\]\([^)]*\)", r"\1", text)
     text = re.sub(r"https?://\S+|www\.\S+", " ", text)
     text = re.sub(r"^\s{0,3}#{1,6}\s*", "", text, flags=re.MULTILINE)
@@ -57,7 +72,8 @@ def clean_for_speech(text: str) -> str:
         else " "
         for char in text
     )
-    return re.sub(r"\s+", " ", text).strip()
+    text = re.sub(r"\s+", " ", text).strip()
+    return re.sub(r"\s+([,;:!?])", r"\1", text)
 
 
 def split_text(text: str, max_chars: int = _MAX_CHUNK_CHARS) -> list[str]:
@@ -111,33 +127,28 @@ class SpeechSynthesizer:
         self,
         voice: str | None = None,
         device: str = "cpu",
-        engine: str = "kitten",
         language: str = "ru",
         *,
         kitten_model_dir: str | Path | None = None,
     ) -> None:
-        if engine not in SUPPORTED_ENGINES:
-            raise ValueError(f"Unsupported TTS engine {engine!r}; choose from {SUPPORTED_ENGINES}.")
         if device not in SUPPORTED_DEVICES:
             raise ValueError(f"Unsupported TTS device {device!r}; choose from {SUPPORTED_DEVICES}.")
 
-        voice = voice or ("Dmitri" if engine == "kitten" else "M1")
-        valid_voices = KITTEN_VOICES if engine == "kitten" else SUPERTONIC_VOICES
-        if voice not in valid_voices:
+        voice = voice or "Dmitri"
+        if voice not in KITTEN_VOICES:
             raise ValueError(
                 f"Voice {voice!r} is not supported; choose from {SUPPORTED_VOICES}."
             )
         if language not in SUPPORTED_LANGUAGES:
             raise ValueError(f"Unsupported TTS language {language!r}; choose from {SUPPORTED_LANGUAGES}.")
 
-        self.engine = engine
+        self.engine = "kitten"
         self.voice = voice
         self.device = device
         self.language = language
         self.kitten_model_dir = kitten_model_dir
-        self.MODEL_ID = KITTEN_MODEL_ID if engine == "kitten" else SUPERTONIC_MODEL_ID
+        self.MODEL_ID = KITTEN_MODEL_ID
         self._model = None
-        self._voice_style = None
         self._sample_rate = SAMPLE_RATE
 
     def load(self) -> float:
@@ -146,36 +157,23 @@ class SpeechSynthesizer:
             return 0.0
         started = time.perf_counter()
         try:
-            if self.engine == "kitten":
-                from kittenml import KittenTTS
-            else:
-                from supertonic import TTS
+            from kittenml import KittenTTS
         except ImportError as exc:
-            package = "kittenml" if self.engine == "kitten" else "supertonic"
-            raise TTSError(f"{package} is not installed. Install project requirements.") from exc
+            raise TTSError("kittenml is not installed. Install project requirements.") from exc
         try:
-            if self.engine == "kitten":
-                directory = _kitten_directory(self.kitten_model_dir)
-                model = KittenTTS(str(directory), backend="onnx", weights="int8", device="cpu")
-                # Kitten initializes these lazily. Touch them here so startup
-                # includes model/session and selected-language voice setup.
-                model._session(self.language)
-                _, voice_key = model.resolve_voice(self.voice, self.language)
-                model._pack(self.language, voice_key)
-                model.phonemize("Проверка загрузки модели.", language=self.language)
-                sample_rate = int(model.sample_rate)
-                voice_style = None
-            else:
-                model = TTS(model=self.MODEL_ID, auto_download=True)
-                voice_style = model.get_voice_style(voice_name=self.voice)
-                sample_rate = int(getattr(model, "sample_rate", 44_100))
+            directory = _kitten_directory(self.kitten_model_dir)
+            model = KittenTTS(str(directory), backend="onnx", weights="int8", device="cpu")
+            model._session(self.language)
+            _, voice_key = model.resolve_voice(self.voice, self.language)
+            model._pack(self.language, voice_key)
+            model.phonemize("Проверка загрузки модели.", language=self.language)
+            sample_rate = int(model.sample_rate)
         except TTSError:
             raise
         except Exception as exc:
             raise TTSError(f"Could not load {self.engine} TTS model {self.MODEL_ID}: {exc}") from exc
 
         self._model = model
-        self._voice_style = voice_style
         self._sample_rate = sample_rate
         return time.perf_counter() - started
 
@@ -190,27 +188,16 @@ class SpeechSynthesizer:
         np = __import__("numpy")
         started = time.perf_counter()
         outputs = []
-        trim_samples = int(self._sample_rate * _AUDIO_TRIM_SECONDS) if self.engine == "kitten" else 0
         try:
-            for index, chunk in enumerate(chunks):
-                if self.engine == "kitten":
-                    audio = self._model.generate(
-                        chunk, voice=self.voice, language=self.language
-                    )
-                else:
-                    audio, _duration = self._model.synthesize(
-                        text=chunk,
-                        voice_style=self._voice_style,
-                        lang=self.language,
-                        total_steps=8,
-                    )
-                audio = np.asarray(audio, dtype=np.float32).reshape(-1)
-                if 0 < trim_samples < audio.size:
-                    audio = audio[trim_samples:]
-                if audio.size:
-                    outputs.append(audio)
-                if index + 1 < len(chunks):
-                    outputs.append(np.zeros(int(self._sample_rate * _AUDIO_GAP_SECONDS), dtype=np.float32))
+            for chunk in chunks:
+                # SDK generate() inserts its own fixed 150 ms silence. Collect
+                # its unjoined parts instead; this remains a blocking TTS call.
+                for audio in self._model.generate_stream(chunk, voice=self.voice, language=self.language):
+                    audio = np.asarray(audio, dtype=np.float32).reshape(-1)
+                    if audio.size:
+                        if outputs:
+                            outputs.append(np.zeros(int(self._sample_rate * AUDIO_GAP_SECONDS), dtype=np.float32))
+                        outputs.append(audio)
         except Exception as exc:
             raise TTSError(f"{self.engine} speech synthesis failed: {exc}") from exc
 

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import logging
 import time
 from collections.abc import Iterator
 from contextlib import closing
@@ -115,6 +116,18 @@ class OllamaClient:
         message = result.get("message")
         if not isinstance(message, dict):
             raise OllamaError("Ollama вернула ответ без корректного message.")
+        content = str(message.get("content") or "")
+        logging.getLogger("grub.ollama").debug(
+            "Response model=%s stream=false wall=%.3fs tokens=%s done_reason=%s content_chars=%d tool_calls=%d",
+            self.model, time.perf_counter() - started, result.get("eval_count"),
+            result.get("done_reason"), len(content), len(message["tool_calls"]) if isinstance(message.get("tool_calls"), list) else 0,
+        )
+        if not content.strip() and not message.get("tool_calls"):
+            logging.getLogger("grub.ollama").warning(
+                "Empty Gemma response: model=%s done=%s done_reason=%s eval_count=%s thinking_chars=%d",
+                self.model, result.get("done"), result.get("done_reason"), result.get("eval_count"),
+                len(str(message.get("thinking") or "")),
+            )
         return message, elapsed
 
     def chat_messages_stream(
@@ -138,6 +151,10 @@ class OllamaClient:
         }
         if tools is not None:
             payload["tools"] = tools
+
+        started = time.perf_counter()
+        content_chars = 0
+        logging.getLogger("grub.ollama").debug("Streaming request model=%s messages=%d tools=%d", self.model, len(messages), len(tools or []))
 
         # Each stream owns its connection, including when its caller stops early.
         try:
@@ -164,7 +181,11 @@ class OllamaClient:
                             raise OllamaError("Ollama вернула строку NDJSON без JSON-объекта.")
                         if packet.get("error"):
                             raise OllamaError(str(packet["error"]))
+                        content_chars += len(str((packet.get("message") or {}).get("content") or "")) if isinstance(packet.get("message"), dict) else 0
                         if packet.get("done") is True:
+                            logging.getLogger("grub.ollama").debug("Stream finished wall=%.3fs content_chars=%d done_reason=%s", time.perf_counter() - started, content_chars, packet.get("done_reason"))
+                            if content_chars == 0:
+                                logging.getLogger("grub.ollama").warning("Empty Gemma stream: model=%s done_reason=%s eval_count=%s", self.model, packet.get("done_reason"), packet.get("eval_count"))
                             break
                         yield packet
                     else:

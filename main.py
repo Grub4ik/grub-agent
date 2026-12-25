@@ -6,7 +6,10 @@ from __future__ import annotations
 import argparse
 from functools import partial
 import os
+import logging
 import sys
+
+from grub.logging_config import configure_logging, request_context, mark_private
 
 from grub.agent import AgentCore, ToolExecutor, ToolRegistry
 from grub.audio import AudioCapture, AudioError
@@ -47,7 +50,6 @@ from grub.tools.playlists import PLAY_PLAYLIST_SCHEMA, STOP_MUSIC_SCHEMA, Playli
 from grub.tools.work_protocol import WORK_PROTOCOL_SCHEMA, WorkProtocol
 from grub.tts import (
     SUPPORTED_DEVICES,
-    SUPPORTED_ENGINES,
     SUPPORTED_LANGUAGES,
     SUPPORTED_VOICES,
     SpeechSynthesizer,
@@ -69,6 +71,7 @@ def _choice_env(name: str, choices: tuple[str, ...], default: str | None) -> str
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Local Grub voice assistant")
+    parser.add_argument("--debug", action="store_true", help="show detailed logs with request IDs and tracebacks")
     parser.add_argument("--no-tts", action="store_true", help="disable speech synthesis")
     parser.add_argument("--kitten-model-dir", help="directory containing the installed Kitten model")
     speech_mode = parser.add_mutually_exclusive_group()
@@ -85,25 +88,19 @@ def _parser() -> argparse.ArgumentParser:
         "--voice",
         choices=SUPPORTED_VOICES,
         default=_choice_env("GRUB_TTS_VOICE", SUPPORTED_VOICES, None),
-        help="TTS voice (Kitten defaults to Dmitri; Supertonic defaults to M1)",
-    )
-    parser.add_argument(
-        "--tts-engine",
-        choices=SUPPORTED_ENGINES,
-        default=_choice_env("GRUB_TTS_ENGINE", SUPPORTED_ENGINES, "kitten"),
-        help="speech engine: kitten (default) or supertonic",
+        help="Kitten TTS voice (Dmitri)",
     )
     parser.add_argument(
         "--tts-device",
         choices=SUPPORTED_DEVICES,
         default="cpu",
-        help="TTS device; both supported engines use CPU ONNX Runtime",
+        help="TTS device; Kitten uses CPU ONNX Runtime",
     )
     parser.add_argument(
         "--tts-language",
         choices=SUPPORTED_LANGUAGES,
         default=_choice_env("GRUB_TTS_LANGUAGE", SUPPORTED_LANGUAGES, "ru"),
-        help="TTS text language: ru by default, or na/en for supported engines",
+        help="TTS text language: ru (default) or en",
     )
     parser.add_argument(
         "--playback-device",
@@ -118,6 +115,7 @@ def _parser() -> argparse.ArgumentParser:
 def main() -> int:
     try:
         args = _parser().parse_args()
+        configure_logging(args.debug)
         configure_cuda_library_path()
 
         audio_device_value = os.environ.get("GRUB_AUDIO_DEVICE", "").strip()
@@ -173,7 +171,9 @@ def main() -> int:
             )
         except (MemoryError, OSError, ValueError) as exc:
             memory = None
-            print(f"[MEMORY] Disabled; install/configure Chroma to enable saved facts: {exc}", file=sys.stderr)
+            with request_context():
+                mark_private()
+                logging.getLogger("grub.memory").warning("Memory disabled; check Chroma configuration (%s).", type(exc).__name__, exc_info=True)
         registry.register(
             name="get_system_info",
             description="Get the operating system name, release, and architecture.",
@@ -354,7 +354,6 @@ def main() -> int:
             output_device=feedback_device,
         )
         tts = None if args.no_tts else SpeechSynthesizer(
-            engine=args.tts_engine,
             voice=args.voice,
             device=args.tts_device,
             language=args.tts_language,
@@ -373,10 +372,10 @@ def main() -> int:
             llm.close()
         return 0
     except KeyboardInterrupt:
-        print("\n[GRUB] Завершение работы.")
+        logging.getLogger("grub.app").info("Завершение работы.")
         return 0
     except (AudioError, OllamaError, STTError, OSError, ValueError) as exc:
-        print(f"[ERROR] {exc}", file=sys.stderr)
+        logging.getLogger("grub.app").error("Startup/runtime failure: %s", exc, exc_info=True)
         return 1
 
 

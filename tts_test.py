@@ -17,14 +17,9 @@ TEST_PHRASE = (
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Synthesize and play a local Supertonic 3 phrase")
-    parser.add_argument("--voice", choices=SUPPORTED_VOICES, default="M1")
-    parser.add_argument("--language", choices=("na", "ru", "en"), default="na")
-    parser.add_argument(
-        "--compare-languages",
-        action="store_true",
-        help="synthesize and play the phrase once with lang=na and once with lang=ru",
-    )
+    parser = argparse.ArgumentParser(description="Synthesize and play a local Kitten TTS 2 Mini phrase")
+    parser.add_argument("--voice", choices=SUPPORTED_VOICES, default="Dmitri")
+    parser.add_argument("--language", choices=("ru", "en"), default="ru")
     parser.add_argument("--text", default=TEST_PHRASE, help="text to synthesize")
     parser.add_argument("--playback-device", type=int, default=None)
     parser.add_argument("--volume", type=float, default=1.0)
@@ -38,10 +33,10 @@ def main() -> int:
         return 2
 
     try:
-        synthesizer = SpeechSynthesizer(voice=args.voice, language=args.language, engine="supertonic")
+        synthesizer = SpeechSynthesizer(voice=args.voice, language=args.language)
         loaded = synthesizer.load()
         print(f"{synthesizer.engine} {synthesizer.MODEL_ID} loaded in {loaded:.2f}s.")
-        languages = ("na", "ru") if args.compare_languages else (args.language,)
+        languages = (args.language,)
         player = AudioPlayback(device=args.playback_device, volume=args.volume)
         for language in languages:
             synthesizer.language = language
@@ -52,7 +47,7 @@ def main() -> int:
                 f"audio {audio.duration:.3f}s at {audio.sample_rate} Hz; RTF {rtf:.3f}."
             )
             player.play(audio.samples, audio.sample_rate)
-            print(f"Played Supertonic 3 voice {synthesizer.voice} (lang={language}).")
+            print(f"Played Kitten voice {synthesizer.voice} (lang={language}).")
     except (TTSError, PlaybackError, ValueError) as exc:
         print(f"TTS audition failed: {exc}", file=sys.stderr)
         return 1

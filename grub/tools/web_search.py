@@ -1,12 +1,18 @@
-"""Small read-only web search tool using DuckDuckGo's HTML results page."""
+"""Read-only web metasearch with DDGS and locally ranked results."""
 
 from __future__ import annotations
 
-from html.parser import HTMLParser
+import json
+import logging
+import os
+from pathlib import Path
 import re
-from urllib.error import HTTPError, URLError
-from urllib.parse import parse_qs, urlencode, urlsplit
-from urllib.request import Request, urlopen
+import subprocess
+import sys
+from threading import Lock
+from time import monotonic
+from urllib.parse import parse_qs, urlsplit
+from urllib.request import getproxies
 from typing import Any
 
 
@@ -27,9 +33,13 @@ WEB_SEARCH_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
-_SEARCH_URL = "https://html.duckduckgo.com/html/"
 _TIMEOUT_SECONDS = 12
-_MAX_RESPONSE_BYTES = 1_000_000
+_BLOCK_COOLDOWN_SECONDS = 300
+_SEARCH_BACKENDS = {"auto", "yahoo", "brave", "duckduckgo", "startpage", "mojeek", "wikipedia", "grokipedia"}
+_BLOCKED_UNTIL: dict[str, float] = {}
+_BLOCK_LOCK = Lock()
+_WORKER_COMMAND = (sys.executable, "-m", "grub.search_worker")
+_ROOT = Path(__file__).resolve().parents[2]
 _FETCH_RESULTS = 12
 _MAX_RESULTS = 6
 _MAX_FIELD_LENGTH = 1_200
@@ -40,63 +50,10 @@ _QUERY_STOP_WORDS = {
 }
 
 
-class _DuckDuckGoHTMLParser(HTMLParser):
-    """Collect result links and snippets from DuckDuckGo's non-JavaScript HTML page."""
-
-    def __init__(self) -> None:
-        super().__init__(convert_charrefs=True)
-        self.results: list[dict[str, str]] = []
-        self._active_field: str | None = None
-        self._active_depth = 0
-        self._text: list[str] = []
-
-    @staticmethod
-    def _has_class(attrs: list[tuple[str, str | None]], class_name: str) -> bool:
-        classes = next((value or "" for key, value in attrs if key == "class"), "")
-        return class_name in classes.split()
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        attrs_dict = dict(attrs)
-        if tag == "a" and self._has_class(attrs, "result__a"):
-            self.results.append({"title": "", "url": attrs_dict.get("href") or "", "snippet": ""})
-            self._start_field("title")
-        elif self.results and self._has_class(attrs, "result__snippet"):
-            self._start_field("snippet")
-        elif self._active_field is not None and tag not in {"br", "img", "meta", "link", "input"}:
-            self._active_depth += 1
-
-    def handle_endtag(self, tag: str) -> None:
-        if self._active_field is None:
-            return
-        if tag == "a" and self._active_field == "title":
-            self._finish_field()
-        elif tag in {"a", "div", "span"} and self._active_field == "snippet" and self._active_depth == 0:
-            self._finish_field()
-        elif self._active_depth > 0:
-            self._active_depth -= 1
-
-    def handle_data(self, data: str) -> None:
-        if self._active_field is not None:
-            self._text.append(data)
-
-    def _start_field(self, field: str) -> None:
-        self._active_field = field
-        self._active_depth = 0
-        self._text = []
-
-    def _finish_field(self) -> None:
-        value = re.sub(r"\s+", " ", " ".join(self._text)).strip()[:_MAX_FIELD_LENGTH]
-        if self.results and self._active_field:
-            self.results[-1][self._active_field] = value
-        self._active_field = None
-        self._active_depth = 0
-        self._text = []
-
-
 def _unwrap_result_url(raw_url: str) -> str | None:
     """Extract a destination URL from DuckDuckGo's redirect link and reject non-web URLs."""
     parsed = urlsplit(raw_url)
-    if parsed.hostname and parsed.hostname.endswith("duckduckgo.com"):
+    if parsed.hostname and (parsed.hostname == "duckduckgo.com" or parsed.hostname.endswith(".duckduckgo.com")):
         destination = parse_qs(parsed.query).get("uddg", [None])[0]
         if destination:
             raw_url = destination
@@ -130,57 +87,115 @@ def _rank_results(query: str, results: list[dict[str, str]]) -> list[dict[str, A
     return [item for _score, _position, item in ranked]
 
 
+def _run_search(query: str, backend: str, deadline: float) -> list[dict[str, Any]]:
+    """Run DDGS with a killable deadline and retain service cooldown events."""
+    with _BLOCK_LOCK:
+        now = monotonic()
+        for name in list(_BLOCKED_UNTIL):
+            if _BLOCKED_UNTIL[name] <= now:
+                del _BLOCKED_UNTIL[name]
+        blocked = list(_BLOCKED_UNTIL)
+    logging.getLogger("grub.search").debug("Search backend=%s cooldown_services=%s", backend, blocked)
+    if backend in blocked:
+        raise RuntimeError("Поисковик временно заблокировал запросы. Подождите до 5 минут или выберите другой GRUB_SEARCH_BACKEND.")
+    proxies = getproxies()
+    payload = {
+        "query": query, "backend": backend, "blocked": blocked,
+        "proxy": proxies.get("https") or proxies.get("all") or proxies.get("http"),
+        "timeout": _TIMEOUT_SECONDS,
+    }
+    if monotonic() >= deadline:
+        raise RuntimeError("Веб-поиск недоступен: истекло общее время ожидания (12 секунд).")
+    timed_out = False
+    try:
+        with subprocess.Popen(
+            _WORKER_COMMAND, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, text=True, encoding="utf-8", cwd=_ROOT,
+        ) as process:
+            try:
+                output, _ = process.communicate(
+                    json.dumps(payload), timeout=max(0.001, deadline - monotonic()),
+                )
+            except subprocess.TimeoutExpired:
+                timed_out = True
+                process.kill()
+                output, _ = process.communicate()
+            except BaseException:
+                process.kill()
+                process.communicate()
+                raise
+    except OSError as exc:
+        raise RuntimeError("Веб-поиск недоступен: не удалось запустить процесс DDGS.") from exc
+
+    result: dict[str, Any] = {}
+    for line in output.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(event, dict):
+            continue
+        name = event.get("blocked")
+        if isinstance(name, str) and name in _SEARCH_BACKENDS:
+            with _BLOCK_LOCK:
+                _BLOCKED_UNTIL[name] = monotonic() + _BLOCK_COOLDOWN_SECONDS
+        if "items" in event or "error" in event:
+            result = event
+    if timed_out or monotonic() >= deadline or result.get("error") == "timeout":
+        raise RuntimeError("Веб-поиск недоступен: истекло общее время ожидания (12 секунд).")
+    if result.get("error") == "blocked":
+        raise RuntimeError("Поисковики временно ограничили запросы или требуют CAPTCHA. Повторных запросов к заблокированным сервисам не будет в течение 5 минут.")
+    if result.get("error") == "empty":
+        return []
+    if process.returncode or "items" not in result:
+        raise RuntimeError("Веб-поиск недоступен. Проверьте интернет или прокси и установку ddgs из requirements.txt.")
+    return result["items"]
+
+
 def web_search(query: str) -> dict[str, Any]:
     """Search the public web and return relevant titles, snippets, and source URLs."""
+    deadline = monotonic() + _TIMEOUT_SECONDS
     query = query.strip()
     if len(query) < 2:
         raise ValueError("Search query must contain at least 2 characters.")
     if len(query) > 200:
         raise ValueError("Search query cannot exceed 200 characters.")
 
-    url = f"{_SEARCH_URL}?{urlencode({'q': query, 'kl': 'ru-ru', 's': '0'})}"
-    request = Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/124 Safari/537.36",
-            "Accept": "text/html,application/xhtml+xml",
-            "Accept-Language": "ru,en;q=0.8",
-        },
-    )
-    try:
-        with urlopen(request, timeout=_TIMEOUT_SECONDS) as response:
-            html_bytes = response.read(_MAX_RESPONSE_BYTES + 1)
-    except HTTPError as exc:
-        raise RuntimeError(f"Web search returned HTTP {exc.code}.") from exc
-    except (URLError, TimeoutError, OSError) as exc:
-        raise RuntimeError("Веб-поиск недоступен. Проверьте интернет или прокси.") from exc
-
-    if len(html_bytes) > _MAX_RESPONSE_BYTES:
-        raise RuntimeError("Web search response exceeded the 1 MB safety limit.")
-
-    parser = _DuckDuckGoHTMLParser()
-    parser.feed(html_bytes.decode("utf-8", errors="replace"))
+    backend = os.environ.get("GRUB_SEARCH_BACKEND", "yahoo").strip().lower()
+    if backend not in _SEARCH_BACKENDS:
+        raise ValueError("Unknown GRUB_SEARCH_BACKEND; choose " + ", ".join(sorted(_SEARCH_BACKENDS)))
+    items = _run_search(query, backend, deadline)
 
     results: list[dict[str, str]] = []
-    for item in parser.results:
-        result_url = _unwrap_result_url(item["url"])
-        if not item["title"] or not result_url:
+    for item in items[:_FETCH_RESULTS]:
+        if not isinstance(item, dict):
+            continue
+        raw_url = item.get("href") or item.get("url")
+        if not isinstance(raw_url, str):
+            continue
+        try:
+            result_url = _unwrap_result_url(raw_url)
+        except ValueError:
+            continue
+        title = item.get("title")
+        snippet = item.get("body") or item.get("snippet") or ""
+        if not result_url or not isinstance(title, str) or not title.strip():
             continue
         results.append({
-            "title": item["title"],
+            "title": re.sub(r"\s+", " ", title).strip()[:_MAX_FIELD_LENGTH],
             "url": result_url,
-            "snippet": item["snippet"],
+            "snippet": re.sub(r"\s+", " ", snippet).strip()[:_MAX_FIELD_LENGTH] if isinstance(snippet, str) else "",
         })
-        if len(results) >= _FETCH_RESULTS:
-            break
 
+    logging.getLogger("grub.search").debug("Search backend=%s raw_results=%d valid_results=%d", backend, len(items), len(results))
     if not results:
-        if b"anomaly-modal" in html_bytes or b"Unfortunately, bots use" in html_bytes:
-            raise RuntimeError("DuckDuckGo blocked this automated search; try again later.")
-        raise RuntimeError("Web search returned no parseable results.")
+        raise RuntimeError("Веб-поиск не вернул подходящих результатов. Попробуйте уточнить запрос.")
 
+    ranked = _rank_results(query, results)[:_MAX_RESULTS]
+    if monotonic() >= deadline:
+        raise RuntimeError("Веб-поиск недоступен: истекло общее время ожидания (12 секунд).")
     return {
         "query": query,
-        "provider": "DuckDuckGo",
-        "results": _rank_results(query, results)[:_MAX_RESULTS],
+        "provider": "DDGS",
+        "results": ranked,
     }

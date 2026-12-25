@@ -29,9 +29,11 @@ class AssistantAgentIntegrationTests(unittest.TestCase):
         tts.synthesize.return_value = SynthesizedAudio([0.1] * 480, 48_000, 0.01)
         playback = Mock()
 
-        def play(_samples, _rate, on_started=None):
+        def play(_samples, _rate, on_started=None, *, on_first_audio=None):
             if on_started:
                 on_started()
+            if on_first_audio:
+                on_first_audio()
             return True
 
         playback.play.side_effect = play

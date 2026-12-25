@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import importlib
+import logging
+import re
 import queue
 import sys
 import threading
 import time
 from enum import Enum
+
+from .logging_config import bind_log_context, logged_request, log_dialogue, mark_private
+from .terminal import quiet_terminal
 
 from .agent import AgentCore
 from .audio import AudioCapture, AudioError, Recording
@@ -18,6 +23,9 @@ from .stream_speech import StreamSpeechRequest
 from .playback import AudioPlayback, PlaybackError
 from .stt import STTError, WhisperSTT
 from .tts import SpeechSynthesizer, TTSError
+
+
+_LOG = logging.getLogger("grub.assistant")
 
 
 STREAM_SYSTEM_PROMPT = (
@@ -130,29 +138,26 @@ class VoiceAssistant:
 
     def run(self) -> None:
         self.llm.check_ready()
-        print(f"[OLLAMA] Connected. Model: {self.llm.model}")
+        logging.getLogger("grub.ollama").debug("Connected; model=%s", self.llm.model)
         self.audio.check_microphone()
-        print("[AUDIO] Microphone ready.")
+        logging.getLogger("grub.audio").debug("Microphone ready")
         model_load_time = self.stt.load()
-        print(f"[STT] Whisper loaded in {model_load_time:.2f}s.")
+        logging.getLogger("grub.stt").debug("Model loaded in %.2fs", model_load_time)
         if self.tts is not None:
             try:
                 tts_load_time = self.tts.load()
-                print(
-                    f"[TTS] {self.tts.engine} {self.tts.MODEL_ID} on {self.tts.device} "
-                    f"loaded in {tts_load_time:.2f}s."
+                logging.getLogger("grub.tts").debug(
+                    "Loaded engine=%s model=%s device=%s in %.2fs",
+                    self.tts.engine, self.tts.MODEL_ID, self.tts.device, tts_load_time,
                 )
             except TTSError as exc:
-                print(f"[TTS] Disabled; text replies remain available: {exc}", file=sys.stderr)
+                logging.getLogger("grub.tts").warning("Disabled; text replies remain available: %s", exc, exc_info=True)
                 self.tts = None
 
         try:
             self._start_listener()
         except Exception as exc:
-            print(
-                f"[KEY] Global F8 is unavailable ({exc}); falling back to terminal ENTER mode.",
-                file=sys.stderr,
-            )
+            _LOG.warning("Global F8 unavailable (%s); switching to ENTER mode.", type(exc).__name__, exc_info=True)
             self._stop_listener()
             if not sys.stdin.isatty():
                 raise AudioError(
@@ -161,12 +166,13 @@ class VoiceAssistant:
             self._run_terminal_fallback()
             return
 
-        print("[GRUB] Ready. Hold F8 to speak from any window. Press Ctrl+C to exit.")
+        _LOG.info("Ready. Hold F8 to speak from any window. Ctrl+C exits.")
         try:
-            listener_alive = self._run_global_loop()
+            with quiet_terminal():
+                listener_alive = self._run_global_loop()
             self._stop_listener()
             if not listener_alive:
-                print("[KEY] Global keyboard listener stopped; switching to ENTER mode.")
+                _LOG.warning("Keyboard listener stopped; switching to ENTER mode.")
                 if not sys.stdin.isatty():
                     raise AudioError("F8 listener stopped and terminal fallback needs a TTY.")
                 self._run_terminal_fallback()
@@ -175,7 +181,7 @@ class VoiceAssistant:
                 try:
                     self.audio.cancel_recording()
                 except Exception as exc:
-                    print(f"[AUDIO] Could not close recording stream: {exc}", file=sys.stderr)
+                    _LOG.error("Could not close recording stream: %s", exc, exc_info=True)
             self._stop_speech()
             self._stop_listener()
             if self._worker is not None and self._worker.is_alive():
@@ -200,7 +206,7 @@ class VoiceAssistant:
                 listener.stop()
                 listener.join(timeout=1)
             except Exception:
-                pass
+                _LOG.debug("Keyboard listener shutdown failed", exc_info=True)
 
     def _on_key_press(self, key) -> None:
         """pynput callback: only filter F8, update flags, and enqueue an event."""
@@ -262,10 +268,10 @@ class VoiceAssistant:
         try:
             self.feedback.recording_started()
             self.audio.start_recording()
-            print("[STATE] LISTENING — speak after the start tone.")
+            _LOG.debug("Listening; speak after the start tone")
         except Exception as exc:
             self._set_state(AssistantState.ERROR)
-            print(f"[ERROR] Could not start recording: {exc}", file=sys.stderr)
+            _LOG.error("Could not start recording: %s", exc, exc_info=True)
 
     def _finish_recording(self, released_at: float | None = None) -> None:
         current = self.state
@@ -286,7 +292,7 @@ class VoiceAssistant:
 
         if error is not None:
             self._set_state(AssistantState.ERROR)
-            print(f"[ERROR] Could not finish recording: {error}", file=sys.stderr)
+            _LOG.error("Could not finish recording: %s", error, exc_info=(type(error), error, error.__traceback__))
             self._recover_to_idle()
             return
         self._set_state(AssistantState.PROCESSING)
@@ -303,7 +309,7 @@ class VoiceAssistant:
                 self._events.put(("processing_done", error))
 
         self._worker = threading.Thread(
-            target=run_request,
+            target=bind_log_context(run_request),
             name="grub-request",
             daemon=True,
         )
@@ -314,14 +320,14 @@ class VoiceAssistant:
         self._pending_speech_interrupt = False
         if error is not None:
             self._set_state(AssistantState.ERROR)
-            print(f"[ERROR] Request failed: {error}", file=sys.stderr)
+            _LOG.error("Request failed (%s); detailed traceback is available with --debug.", type(error).__name__)
             self._recover_to_idle()
             return
         self._set_state(AssistantState.IDLE)
         if interrupted and self._is_f8_down():
             self._begin_recording()
             return
-        print("[GRUB] Ready. Hold F8 to speak.")
+        _LOG.debug("Ready for F8")
 
     def _interrupt_speech(self) -> None:
         if self._pending_speech_interrupt or (
@@ -329,7 +335,7 @@ class VoiceAssistant:
         ):
             return
         self._pending_speech_interrupt = True
-        print("[AUDIO] Speech interrupted; preparing to listen.")
+        _LOG.debug("Speech interrupted; preparing to listen")
         self._stop_speech()
 
     def _stop_speech(self) -> None:
@@ -348,11 +354,11 @@ class VoiceAssistant:
             try:
                 self.audio.cancel_recording()
             except Exception as exc:
-                print(f"[AUDIO] Could not close recording stream: {exc}", file=sys.stderr)
+                _LOG.error("Could not close recording stream: %s", exc, exc_info=True)
         if was_listening:
             self.feedback.recording_stopped()
             self._set_state(AssistantState.ERROR)
-            print(f"[KEY] Recording stopped because {reason}.", file=sys.stderr)
+            _LOG.warning("Recording stopped: %s", reason)
             self._recover_to_idle()
 
     def _wait_for_worker(self) -> None:
@@ -372,7 +378,7 @@ class VoiceAssistant:
                 self._interrupt_speech()
 
     def _run_terminal_fallback(self) -> None:
-        print("[KEY] Terminal fallback: ENTER starts/stops recording; Ctrl+C exits.")
+        _LOG.info("Terminal mode: ENTER starts/stops recording; Ctrl+C exits.")
         while True:
             try:
                 recording = self.audio.record_with_enter(
@@ -381,7 +387,7 @@ class VoiceAssistant:
                 )
             except AudioError as exc:
                 self._set_state(AssistantState.ERROR)
-                print(f"[AUDIO] {exc}", file=sys.stderr)
+                _LOG.error("Recording failed: %s", exc, exc_info=True)
                 self._recover_to_idle()
                 continue
 
@@ -391,25 +397,34 @@ class VoiceAssistant:
                 self.process_recording(recording, released_at=released_at)
             except Exception as exc:
                 self._set_state(AssistantState.ERROR)
-                print(f"[ERROR] Request failed: {exc}", file=sys.stderr)
+                _LOG.error("Request failed (%s); detailed traceback is available with --debug.", type(exc).__name__)
                 self._recover_to_idle()
             else:
                 self._set_state(AssistantState.IDLE)
-                print("[GRUB] Ready. Press ENTER when you want to speak.")
+                _LOG.debug("Ready for ENTER")
 
     def _fallback_recording_started(self) -> None:
         self.feedback.recording_started()
         self._set_state(AssistantState.LISTENING)
-        print("[STATE] LISTENING — speak after the start tone.")
+        _LOG.debug("Listening; speak after the start tone")
 
     def _recover_to_idle(self) -> None:
         self._set_state(AssistantState.IDLE)
-        print("[GRUB] Ready.")
+        _LOG.debug("Ready")
 
     def _set_state(self, state: AssistantState) -> None:
         with self._state_lock:
+            previous = self._state
             self._state = state
+        _LOG.debug("State %s -> %s", previous.value, state.value)
 
+    @staticmethod
+    def _log_transcript(text: str) -> None:
+        if re.search(r"\b(?:запомни|вспомни|забудь|remember|forget)\b|что.{0,30}помнишь|личн\w*\s+памят", text, re.I):
+            mark_private()
+        log_dialogue("grub.stt", text)
+
+    @logged_request
     def process_recording(self, recording: Recording, *, released_at: float | None = None) -> None:
         request_started = time.perf_counter()
         if self.stream_speech or self.agent_speech:
@@ -427,32 +442,27 @@ class VoiceAssistant:
 
         text, stt_time = self.stt.transcribe(recording.samples)
         if not text.strip():
-            print("[STT] No speech recognized; empty request ignored.")
+            logging.getLogger("grub.stt").warning("No speech recognized; request ignored.")
             return
 
-        print(f"[STT] {text}")
-        print(f"[STT] Time: {stt_time:.2f}s")
+        self._log_transcript(text)
+        logging.getLogger("grub.stt").debug("Recognition took %.3fs", stt_time)
         agent_response = self.agent.run(text)
-        for result in agent_response.tool_results:
-            if result.success:
-                print(f"[TOOL] {result.tool} completed.")
-            else:
-                print(f"[TOOL] {result.tool} failed: {result.error}", file=sys.stderr)
 
         answer = agent_response.text
         if not answer:
-            print("[AGENT] No final text response was returned.", file=sys.stderr)
+            _LOG.warning("Agent returned no final text; tool_calls=%d complete=%s", agent_response.tool_calls, agent_response.complete)
             return
 
         total_time = time.perf_counter() - request_started
-        print(f"[GRUB] {answer}")
-        print(f"[LLM] Time: {agent_response.llm_seconds:.2f}s")
-        print(f"[GRUB] Total processing time: {total_time:.2f}s")
+        log_dialogue("grub.reply", answer)
+        _LOG.debug("LLM time=%.3fs", agent_response.llm_seconds)
+        _LOG.debug("Total processing time=%.3fs", total_time)
         if self.tts is not None:
             if self.parallel_speech:
                 self._speak_fragments(answer, released_at if released_at is not None else request_started)
             else:
-                self._speak(answer)
+                self._speak(answer, released_at if released_at is not None else request_started)
 
     def _process_stream_recording(self, recording: Recording, request: StreamSpeechRequest) -> None:
         try:
@@ -461,24 +471,27 @@ class VoiceAssistant:
             if request.cancel.is_set():
                 return
             if not text.strip():
-                print("[STT] No speech recognized; empty request ignored.")
+                logging.getLogger("grub.stt").warning("No speech recognized; request ignored.")
                 return
-            print(f"[STT] {text}\n[STT] Time: {stt_time:.2f}s")
+            self._log_transcript(text)
+            logging.getLogger("grub.stt").debug("Recognition took %.3fs", stt_time)
             user = {"role": "user", "content": text}
-            print("[GRUB] ", end="", flush=True)
             def final_text() -> str:
                 response = self.agent.run(text)
+                if response.text and not request.cancel.is_set():
+                    log_dialogue("grub.reply", response.text)
                 return response.text or ""
 
-            try:
-                answer = request.run(
-                    self.llm, [*self._stream_history, user], self.tts, self.playback,
-                    on_text=lambda fragment: print(fragment, end="", flush=True),
-                    on_playback_started=lambda: self._set_state(AssistantState.SPEAKING),
-                    final_text=final_text if self.agent_speech else None,
-                )
-            finally:
-                print(flush=True)
+            answer = request.run(
+                self.llm, [*self._stream_history, user], self.tts, self.playback,
+                on_text=lambda _fragment: None,
+                on_playback_started=lambda: self._set_state(AssistantState.SPEAKING),
+                final_text=final_text if self.agent_speech else None,
+            )
+            if answer and answer.strip() and not self.agent_speech:
+                log_dialogue("grub.reply", answer)
+            elif not (answer and answer.strip()) and not request.cancel.is_set():
+                _LOG.warning("No final text from %s; no reply audio generated.", "AgentCore" if self.agent_speech else "Ollama")
             if not self.agent_speech and answer and answer.strip() and not request.cancel.is_set():
                 self._stream_history.extend((user, {"role": "assistant", "content": answer}))
                 self._stream_history = self._stream_history[-2 * self.llm.history_turns:]
@@ -489,47 +502,52 @@ class VoiceAssistant:
                 f"{stage}={timings[stage]:.3f}s" if stage in timings else f"{stage}=—"
                 for stage in stages
             ]
-            print("[STREAM] " + " | ".join(fields))
+            _LOG.debug("Pipeline timings: %s", " | ".join(fields))
 
     def _speak_fragments(self, answer: str, started_at: float) -> None:
         cancel = threading.Event()
         with self._state_lock:
             self._speech_cancel = cancel
+            previous = self._state
             # Keep F8 cancellation active during synthesis and between fragments.
             self._state = AssistantState.SPEAKING
+        _LOG.debug("State %s -> SPEAKING", previous.value)
 
         def first_audio() -> None:
-            print(f"[AUDIO] Time to first output block: {time.perf_counter() - started_at:.3f}s.")
+            logging.getLogger("grub.playback").info("First audio latency=%.3fs", time.perf_counter() - started_at)
 
         try:
             speak_in_parallel(answer, self.tts, self.playback, cancel, first_audio)
         except (TTSError, PlaybackError) as exc:
-            print(f"[AUDIO] Parallel speech failed: {exc}", file=sys.stderr)
+            _LOG.error("Parallel speech failed: %s", exc, exc_info=True)
         finally:
             with self._state_lock:
                 self._speech_cancel = None
 
-    def _speak(self, answer: str) -> None:
+    def _speak(self, answer: str, started_at: float | None = None) -> None:
         try:
-            print("[TTS] Synthesizing...")
+            logging.getLogger("grub.tts").debug("Synthesizing")
             audio = self.tts.synthesize(answer)
-            print(f"[TTS] Generated in {audio.synthesis_seconds:.2f}s")
-            print(f"[TTS] Audio duration: {audio.duration:.2f}s")
+            logging.getLogger("grub.tts").debug("Synthesis took %.3fs", audio.synthesis_seconds)
+            logging.getLogger("grub.tts").debug("Audio duration=%.3fs", audio.duration)
         except TTSError as exc:
-            print(f"[TTS] Synthesis failed; text answer is still available: {exc}", file=sys.stderr)
+            _LOG.error("Synthesis failed; text reply remains available: %s", exc, exc_info=True)
             return
 
-        print("[AUDIO] Playing response...")
+        _LOG.debug("Playing response")
         try:
             completed = self.playback.play(
                 audio.samples,
                 audio.sample_rate,
                 on_started=lambda: self._set_state(AssistantState.SPEAKING),
+                on_first_audio=lambda: logging.getLogger("grub.playback").info(
+                    "First audio latency=%.3fs", time.perf_counter() - started_at,
+                ) if started_at is not None else None,
             )
         except PlaybackError as exc:
-            print(f"[AUDIO] Playback failed: {exc}", file=sys.stderr)
+            _LOG.error("Playback failed: %s", exc, exc_info=True)
             return
         if completed:
-            print("[AUDIO] Finished.")
+            _LOG.debug("Playback finished")
         else:
-            print("[AUDIO] Playback stopped.")
+            _LOG.debug("Playback stopped")

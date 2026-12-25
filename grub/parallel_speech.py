@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import queue
+import logging
 import re
 import threading
 from collections.abc import Callable, Iterator
 
+from .logging_config import bind_log_context
+
 from .playback import AudioPlayback, PlaybackError
-from .tts import SpeechSynthesizer, SynthesizedAudio, clean_for_speech
+from .tts import SpeechSynthesizer, SynthesizedAudio, clean_for_speech, prepend_pause
 
 _END = object()
 _BOUNDARY = re.compile(r"""[.!?…]+["'»”)]*(?=\s|$)""")
@@ -61,6 +64,8 @@ def speak_in_parallel(
                 if audio is _END or cancel.is_set():
                     return
                 assert isinstance(audio, SynthesizedAudio)
+                if not first:
+                    audio = prepend_pause(audio)
                 if not playback.play(
                     audio.samples, audio.sample_rate, cancel=cancel,
                     on_first_audio=on_first_audio if first else None,
@@ -69,10 +74,11 @@ def speak_in_parallel(
                     return
                 first = False
         except Exception as exc:
+            logging.getLogger("grub.playback").error("Playback worker failed (%s)", type(exc).__name__, exc_info=True)
             errors.put(exc)
             cancel.set()
 
-    player = threading.Thread(target=consume, name="grub-fragment-playback", daemon=True)
+    player = threading.Thread(target=bind_log_context(consume), name="grub-fragment-playback", daemon=True)
     player.start()
     try:
         for sentence in sentences(answer):

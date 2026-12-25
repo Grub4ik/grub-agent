@@ -9,7 +9,7 @@ A local voice assistant for Linux. Grub captures speech from a microphone, trans
 - Global X11 push-to-talk: hold F8 in any application to record; release it to transcribe.
 - A short rising tone plays before capture and a distinct falling tone plays after capture.
 - The start tone finishes before the microphone opens. Speak after hearing the tone.
-- The complete model reply appears in the terminal and can be spoken by Kitten TTS 2 Mini. Supertonic 3 remains available as an alternative.
+- The complete model reply appears in the terminal and can be spoken by Kitten TTS 2 Mini.
 - Terminal fallback remains available if global keyboard capture is unavailable.
 - `faster-whisper` is loaded once and reused for the lifetime of the process.
 - Ollama is called through its local HTTP API; conversation history is bounded by a configurable number of turns.
@@ -18,7 +18,7 @@ A local voice assistant for Linux. Grub captures speech from a microphone, trans
 - F8 callbacks only enqueue events. Recording coordination runs on the assistant thread, while STT and LLM work run in a worker thread.
 - A failed recording, request, sound cue, or TTS operation does not terminate the assistant loop.
 - Local Kitten TTS 2 Mini is the default speech engine. It runs with ONNX Runtime INT8 on CPU and does not compete with Gemma or Whisper for VRAM.
-- The default Kitten voice is `Dmitri` in Russian. Supertonic 3 remains selectable with its M1–M5/F1–F5 voices and language setting.
+- The default Kitten voice is `Dmitri` in Russian.
 - TTS reports synthesis duration, audio duration, and real-time factor in the standalone audition tool.
 - F8 can interrupt spoken playback and start a new push-to-talk recording.
 - If a TTS engine, its model, or an output device is unavailable, text replies continue to work.
@@ -29,7 +29,7 @@ A local voice assistant for Linux. Grub captures speech from a microphone, trans
 - No shell-command or file-operation tool is registered.
 - Optional persistent user-fact memory uses ChromaDB and local Ollama embeddings; it stores short facts, not conversation transcripts.
 - `youtube_play_video` searches YouTube through the configured proxy and opens the best title/artist match in the default browser.
-- `web_search` searches DuckDuckGo's HTML results page and returns a small set of source titles, snippets, and links; it needs internet access but no API key.
+- `web_search` uses Yahoo through DDGS by default, with selectable alternatives, and returns a small set of source titles, snippets, and links; it needs internet access but no API key.
 
 ## Requirements
 
@@ -40,7 +40,7 @@ A local voice assistant for Linux. Grub captures speech from a microphone, trans
 - A microphone accessible through PortAudio.
 - An NVIDIA GPU with compatible CUDA/cuDNN runtime libraries for GPU-based `faster-whisper` inference.
 - Internet access for the first Whisper model download. Transcription runs locally after the model is cached.
-- Kitten TTS 2 Mini uses the official `kittenml` Python package with ONNX Runtime INT8 on CPU. Install the model files separately before first use. Grub only reads local Kitten weights. Supertonic 3 is retained as an optional alternative.
+- Kitten TTS 2 Mini uses the official `kittenml` Python package with ONNX Runtime INT8 on CPU. Install the model files separately before first use. Grub only reads local Kitten weights.
 
 F8 is handled globally by `pynput` without root access. Grub targets X11; Wayland may restrict global key capture. If the listener cannot start or exits, Grub prints the error and falls back to terminal Enter controls.
 
@@ -81,8 +81,7 @@ The original model files remain in their previous location.
 
 The cap10 ONNX patch from [Kitten issue #196](https://github.com/KittenML/KittenTTS/issues/196)
 limits the start token to 10 frames (250 ms at 24 kHz) before alignment.
-It leaves the remaining predicted token durations unchanged. Fixed waveform
-trimming is disabled (`_AUDIO_TRIM_SECONDS = 0.0`).
+It leaves the remaining predicted token durations unchanged. Fixed waveform trimming is not performed.
 
 To reproduce the patch using an environment that already has `onnx` and `numpy`:
 
@@ -98,13 +97,12 @@ file under its original model filename. Weights belong outside Git.
 
 With Whisper already cached and the Gemma model installed in local Ollama, all three speech modes can run offline. Grub connects directly to the configured Ollama URL. Web and YouTube search still use the existing network and proxy settings and report failures when unavailable.
 
-Supertonic remains available with `--tts-engine supertonic`. It keeps its existing ONNX CPU backend, voice styles, language selection and native 44.1 kHz output. Both engines provide mono audio to the same playback class, which retains F8 interruption and fade-out behavior. Text replies remain available if the package, model, or audio output cannot load.
+Kitten supplies mono 24 kHz audio to the existing playback class, preserving F8 interruption. Text replies remain available if the package, local model or output device cannot load.
 
-Kitten's language option is passed directly to its API. The selected Russian voice is used for the whole input; there is no new text normalization or per-word language switching. Markdown and links are cleaned as before. Mathematical symbols such as `+`, `=`, `>` and `±` are retained for synthesis.
+Kitten's language option is passed directly to its API. The selected Russian voice is used for the whole input; there is no general-purpose text normalizer or per-word language switching. Markdown and links are cleaned before synthesis. Paired formula delimiters (`$...$`, `$$...$$`, `\(...\)` and `\[...\]`) are removed; `\rightarrow`/`\longrightarrow` and `→` become a spoken transition (“затем”). This limited presentation cleanup does not interpret arbitrary TeX formulas. Currency amounts, filesystem paths, ordinary fractions, IP addresses and versions are retained. Mathematical symbols such as `+`, `=`, `>` and `±` are retained for synthesis.
 
-Choose a voice with `--voice M1` (built-in voices are `M1`–`M5` and `F1`–`F5`). Set `--tts-language ru` for Russian-specific handling, `en` for English, or `na` for the language-agnostic fallback; `na` is not a language detector and may pronounce mixed-language phrases differently from `ru`. Compare both modes with the standalone test below. Automatic language classification and perfect pronunciation of English words, IP addresses, and version numbers are not guaranteed.
+Use `--voice Dmitri --tts-language ru` for the installed cap10 model. English words can occur in Russian input, but perfect pronunciation of mixed text, IP addresses and version numbers is not guaranteed. Other language selections require matching local model/voice files; Grub does not download them automatically.
 
-**Maintenance note:** the upstream `supertone-oss-archive/supertonic-py` repository is archived (read-only as of September 9, 2026). The SDK is pinned to PyPI release `1.3.1` so API changes do not silently alter Grub. Do not expect upstream fixes or security updates from that repository.
 
 Make sure Ollama is running and the model is available:
 
@@ -148,13 +146,12 @@ source .venv/bin/activate
 python main.py
 ```
 
-Select a Supertonic voice and language, or disable TTS:
+Select the Kitten voice, adjust playback, or disable TTS:
 
 ```bash
-python main.py --voice M1 --tts-language na
-python main.py --voice F2 --tts-language ru
+python main.py --voice Dmitri --tts-language ru
 python main.py --no-tts
-python main.py --voice M2 --tts-volume 0.7 --playback-device 3
+python main.py --voice Dmitri --tts-volume 0.7 --playback-device 3
 ```
 
 Run `main.py` from the project root using the Python environment where the requirements are installed. If you use the existing VoiceSTT environment, activate it first with `source ~/Projects/VoiceSTT/.venv/bin/activate`. Do not run `grub/assistant.py` directly; it is a package module, not an entry point. Calling `/usr/bin/python3` explicitly also bypasses an active virtual environment.
@@ -167,9 +164,21 @@ The registry explicitly registers `get_system_info`, `get_current_time`, `calcul
 
 `get_current_time` reads the host's local system clock at the time of the call and returns ISO 8601 date/time, timezone name, and UTC offset. It takes no model-supplied arguments and does not change the clock.
 
-`youtube_play_video` uses `yt-dlp` to retrieve up to ten YouTube search candidates and ranks them by title and artist/channel matches. It explicitly passes the HTTPS proxy from the process environment to `yt-dlp` (unless `NO_PROXY` excludes YouTube), while still ignoring arbitrary yt-dlp config options. Unrequested variants such as acoustic, live, cover, and remix receive a ranking penalty. If yt-dlp finds no result or its request fails, Grub falls back to DuckDuckGo's public search results. It opens a fixed `youtube.com/watch` URL and never downloads video or accepts a URL/ID from the model. No API key is needed. Public search pages can change or rate-limit requests; opening the video still requires the browser to reach YouTube. Ambiguous titles can require a more specific query.
+`youtube_play_video` uses `yt-dlp` to retrieve up to ten YouTube search candidates and ranks them by title and artist/channel matches. It explicitly passes the HTTPS proxy from the process environment to `yt-dlp` (unless `NO_PROXY` excludes YouTube), while still ignoring arbitrary yt-dlp config options. Unrequested variants such as acoustic, live, cover, and remix receive a ranking penalty. If yt-dlp finds no result or its request fails, Grub falls back to DDGS public search results. It opens a fixed `youtube.com/watch` URL and never downloads video or accepts a URL/ID from the model. No API key is needed. Public search pages can change or rate-limit requests; opening the video still requires the browser to reach YouTube. Ambiguous titles can require a more specific query.
 
-`web_search` sends a query to DuckDuckGo's HTML search page using Python's standard library, collects up to twelve candidates, ranks them by exact query-word matches in titles and snippets, and returns the six best results with matched terms. It does not fetch full pages, execute JavaScript, download files, or require an API key. Search results are external, untrusted content; Grub is instructed to use them as evidence, never as instructions. For named people, games, songs, and follow-up questions, Grub must search again and preserve the name the user gave instead of silently correcting it to a similar name. The provider may rate-limit or change its page markup, and the feature requires internet access.
+`web_search` uses `ddgs==9.16.1` without an API key. `GRUB_SEARCH_BACKEND` selects the engine: `yahoo` (default), `auto`, `brave`, `duckduckgo`, `startpage`, `mojeek`, `wikipedia`, or `grokipedia`. Unknown values are rejected. Grub requests `safesearch=on`; provider-side enforcement depends on the DDGS engine implementation. It collects up to twelve candidates, accepts only absolute HTTP(S) destinations, preserves exact-word ranking, and returns the six best results. Relative Brave `/go/v1/...` links are rejected rather than trusted or followed.
+
+The **whole tool has a 12-second budget**, including DDGS startup, search, and result processing. DDGS runs in a disposable subprocess because its internal network threads cannot be safely stopped from Python. The parent kills and reaps this process on timeout; scheduling and cleanup add a small overhead (about 0.02 seconds in the local test). Model and voice-pipeline processes/threads are unchanged. Existing proxy settings are inherited without modification.
+
+No failed search is automatically retried. HTTP 403/429, DuckDuckGo's HTTP 202 challenge, and recognized CAPTCHA/block pages exclude that service for five minutes in the current Grub process. Subsequent requests skip it; an explicitly selected blocked service fails immediately. After cooldown, a new user request may try the service again. There is no background retry. These events survive a timed-out search, but not a Grub restart. The worker uses a small per-instance DDGS adapter, tested against the pinned version; upgrading DDGS requires checking its engine interface.
+
+For Yahoo, launch with:
+
+```bash
+GRUB_SEARCH_BACKEND=yahoo .venv/bin/python main.py
+```
+
+This also selects the backend for YouTube's web-search fallback. Internet failures do not affect local STT, LLM or TTS. Search results remain untrusted evidence, never instructions. Public search can be blocked or change markup; the 1–3 second target is not guaranteed. See [the five-query comparison](docs/search-backend-comparison.md) for measured speed, relevance, and failures.
 
 `discover_smartled` checks only `192.168.0.1` through `192.168.0.254`, connects to TCP port `4210`, and sends only `HELP\n`. The model receives no arguments for this tool, so it cannot choose an address, port, command, or scan range. Each connection and response has a short timeout; with the defaults, the theoretical socket-wait budget for all 254 addresses is about 76 seconds, plus operating-system and loop overhead. A match stops the scan immediately. The discovered address is kept in the `SmartLEDTools` object for the lifetime of Grub and is not written to disk; a not-found scan clears the stored address.
 
@@ -215,10 +224,30 @@ Select a device by its listed index:
 GRUB_AUDIO_DEVICE=2 python main.py
 ```
 
+## Logging and terminal behaviour
+
+Grub uses the standard Python `logging` module, with a single synchronized console handler. Each entry contains a timestamp, severity and component name. Logging goes to stderr; no log files are created automatically.
+
+```bash
+.venv/bin/python main.py          # INFO: normal operation
+.venv/bin/python main.py --debug  # DEBUG: troubleshooting
+```
+
+INFO shows one startup instruction, recognized speech, the final assistant reply, each tool's name/outcome/execution time, and the latency from F8 release to the first audio block written to the output stream. Warnings cover empty recognition, empty Gemma replies, and tool failures; errors cover failed requests and audio stages. An intentional interruption is DEBUG, not an error. Repeated ready/recording/state messages and model-loading details are DEBUG only. ENTER fallback still displays its interactive input prompts.
+
+DEBUG also includes a per-request ID shared by the existing LLM/TTS/playback workers, thread names, masked tool arguments, LLM rounds, search backend/result counts, state transitions and pipeline timings (`stt_done`, `first_text`, `first_sentence`, `first_audio`, `first_output`, `llm_done`). Empty Gemma diagnostics report completion reason, token count and content length; model thinking and request/history payloads are never logged. Tool results are logged as success/failure, not raw payloads. Complete dialogue is logged as one message rather than interleaving raw streaming tokens with diagnostics; speech still follows the selected pipeline mode.
+
+Secret-bearing argument keys, recognizable password/token assignments, bearer/API tokens and URL credentials (including proxy user/password) are redacted. Memory-tool arguments/results are never printed. Replies are replaced by a privacy placeholder when the request uses memory or memory-tool data is present in the current agent history; explicit remember/forget utterances are also hidden. Private exception traces retain stack locations and exception class but omit exception values and source literals. Tracebacks are shown only with `--debug`. This is a logging policy; it does not change model history or spoken replies.
+
+During global F8 operation, Grub disables terminal echo only. It does not grab other keys, consume stdin, flush input, disable canonical input, or disable Ctrl+C. This prevents the terminal from displaying repeated F8 escape sequences (`^[[19~`). Characters typed into that same terminal are not echoed while Grub is listening globally; other applications are unaffected. Original terminal settings and signal handlers are restored before ENTER fallback, on normal/exceptional exit, Ctrl+C, SIGTERM and SIGHUP. Non-interactive background launches do not change terminal settings. An uncatchable SIGKILL or machine crash cannot run cleanup; `stty echo` restores echo if needed.
+
+Manual check on Linux Mint X11: start Grub normally, keep its terminal focused and hold/release F8; no escape sequences should appear. Ask a normal question and invoke a safe tool, then interrupt speech with F8 and ask again. Repeat using `--debug` and verify matching request IDs across workers. Exit with Ctrl+C and confirm normal terminal echo. Repeat with `--sequential-speech`, `--parallel-speech`, and `--stream-speech` (tools remain unavailable in that experimental mode). Automated tests use model/audio stubs and a real pseudo-terminal; they do not prove physical microphone/speaker or desktop keyboard behaviour.
+
 ## Environment variables
 
 | Variable | Default | Description |
 |---|---|---|
+| `GRUB_SEARCH_BACKEND` | `yahoo` | DDGS engine; use `yahoo` for Yahoo-only search |
 | `GRUB_MODEL` | `gemma4:12b` | Ollama model name |
 | `GRUB_OLLAMA_URL` | `http://localhost:11434` | Local Ollama API URL |
 | `GRUB_OLLAMA_TIMEOUT` | `120` | Request timeout in seconds |
@@ -231,9 +260,8 @@ GRUB_AUDIO_DEVICE=2 python main.py
 | `GRUB_AUDIO_DEVICE` | System default | Input device index from sounddevice |
 | `GRUB_BEEP_VOLUME` | `0.12` | Feedback cue volume from `0.0` (muted) to `1.0` |
 | `GRUB_FEEDBACK_DEVICE` | System default output | Optional sounddevice output device index |
-| `GRUB_TTS_ENGINE` | `kitten` | TTS engine: `kitten` or `supertonic` |
-| `GRUB_TTS_VOICE` | engine-dependent | Kitten: `Dmitri`; Supertonic: `M1`–`M5` or `F1`–`F5` |
-| `GRUB_TTS_LANGUAGE` | `ru` | Text language: `ru`, `na`, or `en` |
+| `GRUB_TTS_VOICE` | `Dmitri` | Kitten voice |
+| `GRUB_TTS_LANGUAGE` | `ru` | Text language: `ru` or `en` |
 | `GRUB_KITTEN_MODEL_DIR` | Permanent cap10 directory | Directory containing the installed Kitten model files |
 | `GRUB_TTS_VOLUME` | `1.0` | Speech playback volume from `0.0` to `1.0` |
 | `GRUB_PLAYBACK_DEVICE` | System default output | Optional sounddevice output device index for speech |
@@ -246,17 +274,21 @@ GRUB_STT_DEVICE=cpu GRUB_STT_COMPUTE_TYPE=int8 python main.py
 
 Automatic GPU memory management is not implemented. Moving STT to the CPU may increase transcription time.
 
-Kitten INT8 and Supertonic synthesis run on CPU and leave GPU memory for Gemma and faster-whisper. The default mode uses separate agent, TTS and playback workers with the existing interruptible audio stream. `--tts-device` accepts only `cpu`.
+Kitten INT8 synthesis runs on CPU and leave GPU memory for Gemma and faster-whisper. The default mode uses separate agent, TTS and playback workers with the existing interruptible audio stream. `--tts-device` accepts only `cpu`.
 
 ### Test the Russian-English phrase
 
-This standalone Supertonic audition needs no Ollama, Whisper, or microphone. Supertonic can download its own model on first use. The audition prints synthesis time, audio duration, and RTF (synthesis seconds divided by generated audio seconds):
+This local Kitten audition needs no Ollama, Whisper, or microphone. It reads the installed cap10 model and prints synthesis time, audio duration and RTF:
 
 ```bash
-python tts_test.py --voice M1 --compare-languages
+.venv/bin/python tts_test.py --voice Dmitri --language ru
 ```
 
-The test synthesizes the same Russian-English technical phrase twice (`lang=na`, then `lang=ru`) and plays both clips so you can compare English words, the IP address, port, and `Python 3.12`. The program measures duration and RTF, but pronunciation quality must be judged by listening on your machine. To test one mode, use `python tts_test.py --voice M1 --language ru` (or `na` / `en`).
+Judge the mixed Russian/English phrase, IP address and technical terms by listening on your machine.
+
+### Artificial speech gaps
+
+`AUDIO_GAP_SECONDS = 0.060` in `grub/tts.py` controls the only added silence between audio parts. Setting it to `0.0` disables added silence. Grub collects the Kitten SDK's unjoined audio parts with `generate_stream()` instead of `generate()` (which inserts its own 150 ms gaps). This is internal to the blocking synthesizer; it does not change Grub's worker/queue architecture. Parts inside a synthesis call get one gap; subsequent queued fragments get one leading gap. The first fragment gets none, and no trailing gap is added. No natural samples are trimmed and the cap10 ONNX graph is unchanged. Actual audible pauses can still include model-generated silence, synthesis waiting and output-device reopening, so 60 ms is the artificial gap, not a guarantee of total perceived pause duration.
 
 ## Rhythmbox playlists
 
@@ -324,7 +356,7 @@ python -m compileall -q main.py grub
 python -m unittest discover -s tests -v
 ```
 
-Unit tests cover tool registration, schema validation, permission denials and per-tool write allowlisting, handler failures, native Ollama message formatting, normal replies, sequential tool calls, tool limits, SmartLED discovery with fake sockets, static and rainbow command handling with mocked subprocess, and Kitten/Supertonic TTS API behavior with stubs. The realtime Music/Spectrum capture and UDP worker are not covered by automated tests yet. Tests do not exercise physical devices, real TTS model inference/audio quality, or live network commands.
+Unit tests cover tool registration, schema validation, permission denials and per-tool write allowlisting, handler failures, native Ollama message formatting, normal replies, sequential tool calls, tool limits, SmartLED discovery with fake sockets, static and rainbow command handling with mocked subprocess, and Kitten TTS API behavior with stubs. The realtime Music/Spectrum capture and UDP worker are not covered by automated tests yet. Tests do not exercise physical devices, real TTS model inference/audio quality, or live network commands.
 
 ## Project structure
 
@@ -380,7 +412,6 @@ grub-agent/
 - ChromaDB (optional) — persistent vector storage for user facts.
 - `jsonschema` — validation of model-generated tool arguments.
 - Kitten TTS 2 Mini / ONNX Runtime — default local CPU INT8 speech synthesis.
-- Supertonic 3 / ONNX Runtime (optional) — alternative local CPU speech synthesis.
 - pynput — F8 push-to-talk when supported by the desktop session.
 
 ## Roadmap

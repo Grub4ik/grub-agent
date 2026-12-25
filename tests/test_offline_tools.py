@@ -1,13 +1,12 @@
 import unittest
 from unittest.mock import patch
-from urllib.error import URLError
 
 from grub.tools import web_search, play_youtube_video
 
 
 class OfflineToolTests(unittest.TestCase):
     def test_web_search_reports_network_unavailable(self):
-        with patch("grub.tools.web_search.urlopen", side_effect=URLError("unreachable")):
+        with patch("grub.tools.web_search._run_search", side_effect=RuntimeError("Веб-поиск недоступен")):
             with self.assertRaisesRegex(RuntimeError, "Веб-поиск недоступен"):
                 web_search("test query")
 

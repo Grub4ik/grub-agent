@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import importlib
+import logging
 import math
-import sys
 
 
 class FeedbackManager:
@@ -44,7 +44,7 @@ class FeedbackManager:
         except Exception as exc:
             self._sound_disabled = True
             if not self._sound_warning_shown:
-                print(f"[AUDIO] Sound cues disabled: {exc}", file=sys.stderr)
+                logging.getLogger("grub.feedback").warning("Sound cues disabled: %s", exc, exc_info=True)
                 self._sound_warning_shown = True
 
     def _make_tone(self, duration: float, start_hz: float, end_hz: float):

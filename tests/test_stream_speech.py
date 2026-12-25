@@ -3,7 +3,7 @@ import threading
 import time
 import unittest
 from contextlib import redirect_stdout
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from grub.assistant import AssistantState, VoiceAssistant
 from grub.audio import Recording
@@ -17,6 +17,10 @@ def packet(text="", **fields):
 
 class StreamSpeechTests(unittest.TestCase):
     def setUp(self):
+        # Queue ordering tests use text as fake audio; padding has numeric tests.
+        pause = patch("grub.stream_speech.prepend_pause", side_effect=lambda audio: audio)
+        pause.start()
+        self.addCleanup(pause.stop)
         self.request = StreamSpeechRequest(time.perf_counter())
         self.llm, self.tts, self.playback = Mock(), Mock(), Mock()
         self.messages = [{"role": "user", "content": "Вопрос"}]
@@ -144,12 +148,12 @@ class StreamSpeechTests(unittest.TestCase):
         stt.transcribe.return_value = ("Вопрос", 0.01)
         assistant = VoiceAssistant(Mock(), stt, self.llm, agent,
                                    tts=self.tts, playback=self.playback, stream_speech=True)
-        with redirect_stdout(io.StringIO()) as output:
+        with self.assertLogs("grub", level="DEBUG") as output:
             for _ in range(2):
                 assistant.process_recording(Recording([0.0], 1.0))
         self.assertEqual(len(self.llm.chat_messages_stream.call_args.args[0]), 3)
         self.assertEqual(len(assistant._stream_history), 2)
-        self.assertIn("stt_done=", output.getvalue())
+        self.assertIn("stt_done=", "\n".join(output.output))
         agent.run.assert_not_called()
 
     def test_f8_cancels_during_processing_before_first_sound(self):

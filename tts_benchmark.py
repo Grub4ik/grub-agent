@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Compare local TTS engines in separate CPU-only processes on Linux.
+"""Benchmark local Kitten TTS in separate CPU-only processes on Linux.
 
-Use a dedicated venv with kittenml 0.9.9, supertonic 1.3.1 and CPU
+Use a dedicated venv with kittenml 0.9.9 and CPU
 onnxruntime. Pass --kitten-model-dir to benchmark a cached checkpoint.
 results.json retains each measured run and per-phrase medians. The WAV for
 each phrase comes from its first measured run at the engine's native rate.
@@ -26,14 +26,7 @@ PHRASES = {
     "technical": "Проверь IP-адрес 192.168.0.42, порт 4210, CUDA, RTX 3060 и версию Python 3.12.",
     "mixed": "Я нашёл SmartLED в Local Network. IP-адрес 192.168.0.42, порт 4210. Используется Python 3.12.",
 }
-CONFIGS = {
-    "supertonic-na-8": ("na", 8),
-    "supertonic-ru-8": ("ru", 8),
-    "supertonic-na-4": ("na", 4),
-    "supertonic-ru-4": ("ru", 4),
-    "kitten-mini-int8": None,
-}
-KITTEN_ID = "KittenML/kitten-tts-2-mini"
+CONFIGS = {"kitten-mini-int8": None}
 
 
 def rss_mib():
@@ -41,41 +34,23 @@ def rss_mib():
         return next(int(line.split()[1]) / 1024 for line in status if line.startswith("VmRSS:"))
 
 
-def load_engine(config, model_dir, kitten_dir):
-    if CONFIGS[config] is None:
-        from kittenml import KittenTTS
+def load_engine(config, kitten_dir):
+    from grub.tts import SpeechSynthesizer
 
-        started = time.perf_counter()
-        engine = KittenTTS(str(kitten_dir) if kitten_dir else KITTEN_ID,
-                           backend="onnx", weights="int8", device="cpu")
-        # Mini loads its session, phonemizer and voice lazily. Count those
-        # initializations as load time; keep the actual warm-up separate.
-        session = engine._session("ru")
-        _, voice_key = engine.resolve_voice("Vincent", "ru")
-        engine._pack("ru", voice_key)
-        engine.phonemize(PHRASES["mixed"], language="ru")
-        if session.get_providers() != ["CPUExecutionProvider"] or engine.weights != "int8":
-            raise RuntimeError("Expected Kitten INT8 on CPU.")
-        elapsed = time.perf_counter() - started
-        return (
-            lambda text: engine.generate(text, voice="Vincent", language="ru"),
-            int(getattr(engine, "sample_rate", 24000)), elapsed, version("kittenml"),
-        )
-
-    from supertonic import TTS
-
-    language, steps = CONFIGS[config]
     started = time.perf_counter()
-    engine = TTS(model="supertonic-3", model_dir=model_dir, auto_download=False)
-    voice = engine.get_voice_style(voice_name="M1")
+    engine = SpeechSynthesizer(kitten_model_dir=kitten_dir)
+    engine.load()
+    session = engine._model._session("ru")
+    if session.get_providers() != ["CPUExecutionProvider"] or engine._model.weights != "int8":
+        raise RuntimeError("Expected Kitten INT8 on CPU.")
     elapsed = time.perf_counter() - started
     return (
-        lambda text: engine.synthesize(text=text, voice_style=voice, lang=language, total_steps=steps)[0],
-        engine.sample_rate, elapsed, version("supertonic"),
+        lambda text: engine.synthesize(text).samples,
+        engine._sample_rate, elapsed, version("kittenml"),
     )
 
 
-def run_worker(config, output, repeats, warmups, model_dir, kitten_dir):
+def run_worker(config, output, repeats, warmups, kitten_dir):
     import numpy as np
     import onnxruntime as ort
 
@@ -84,7 +59,7 @@ def run_worker(config, output, repeats, warmups, model_dir, kitten_dir):
     np.random.seed(42)
     random.seed(42)
     rss_before = rss_mib()
-    synthesize, rate, load, package_version = load_engine(config, model_dir, kitten_dir)
+    synthesize, rate, load, package_version = load_engine(config, kitten_dir)
     rss_loaded = rss_mib()
     for _ in range(warmups):
         for phrase in PHRASES.values():
@@ -129,9 +104,7 @@ def main():
     parser.add_argument("--configs", nargs="+", choices=CONFIGS, default=list(CONFIGS))
     parser.add_argument("--repeats", type=int, default=5)
     parser.add_argument("--warmups", type=int, default=1)
-    parser.add_argument("--supertonic-model-dir", type=Path, default=Path.home() / ".cache/supertonic3")
-    parser.add_argument("--supertonic-python", default=sys.executable, help="Optional separate interpreter")
-    parser.add_argument("--kitten-model-dir", type=Path, help="Local Kitten checkpoint, avoids network in the load timer")
+    parser.add_argument("--kitten-model-dir", type=Path, default=Path.home() / ".local/share/grub-agent/models/kitten-mini-cap10", help="Installed local Kitten checkpoint")
     parser.add_argument("--worker", choices=CONFIGS, help=argparse.SUPPRESS)
     parser.add_argument("--load-only", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
@@ -140,10 +113,10 @@ def main():
     output = args.output.resolve()
     if args.worker:
         if args.load_only:
-            _, _, elapsed, _ = load_engine(args.worker, args.supertonic_model_dir, args.kitten_model_dir)
+            _, _, elapsed, _ = load_engine(args.worker, args.kitten_model_dir)
             print(elapsed)
             return 0
-        result = run_worker(args.worker, output, args.repeats, args.warmups, args.supertonic_model_dir, args.kitten_model_dir)
+        result = run_worker(args.worker, output, args.repeats, args.warmups, args.kitten_model_dir)
         (output / args.worker / "result.json").write_text(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
 
@@ -156,11 +129,10 @@ def main():
     for config in args.configs:
         print(f"Benchmarking {config}...", flush=True)
         (output / config).mkdir(exist_ok=True)
-        python = sys.executable if CONFIGS[config] is None else args.supertonic_python
+        python = sys.executable
         command = [
             python, str(Path(__file__).resolve()), "--worker", config, "--output", str(output),
             "--repeats", str(args.repeats), "--warmups", str(args.warmups),
-            "--supertonic-model-dir", str(args.supertonic_model_dir),
             *(["--kitten-model-dir", str(args.kitten_model_dir.resolve())] if args.kitten_model_dir else []),
         ]
         proc = subprocess.run(command, env=env, check=False)

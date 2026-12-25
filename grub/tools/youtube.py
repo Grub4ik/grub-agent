@@ -78,7 +78,7 @@ def _youtube_video_id(url: str) -> str | None:
 
 
 def _search_youtube_web(query: str) -> dict[str, str] | None:
-    """Find and score YouTube watch-page results via the existing DuckDuckGo web search."""
+    """Find and score YouTube watch-page results via the existing web search."""
     search_result = web_search(f"{query} YouTube")
     query_tokens = _search_tokens(query)
     videos: list[tuple[float, int, dict[str, str]]] = []
@@ -99,7 +99,7 @@ def _search_youtube_web(query: str) -> dict[str, str] | None:
     if not videos:
         return None
     videos.sort(key=lambda item: (-item[0], item[1]))
-    return {**videos[0][2], "provider": "DuckDuckGo"}
+    return {**videos[0][2], "provider": str(search_result.get("provider") or "DDGS")}
 
 
 def _search_youtube_ytdlp(query: str) -> dict[str, str] | None:

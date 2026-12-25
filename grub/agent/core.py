@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 from typing import Any, TYPE_CHECKING
 
 if TYPE_CHECKING:
     from ..tools.playlists import PlaylistTools
 
+from ..logging_config import logged_request, mark_private
 from ..llm import OllamaClient
 from .executor import ToolExecutor
 from .models import AgentResponse, ToolCall, ToolResult
@@ -43,6 +45,7 @@ class AgentCore:
         self._history: list[list[dict[str, Any]]] = []
         self._lock = threading.Lock()
 
+    @logged_request
     def run(self, user_text: str) -> AgentResponse:
         user_text = user_text.strip()
         if not user_text:
@@ -50,6 +53,8 @@ class AgentCore:
 
         with self._lock:
             prior_messages = [message for turn in self._history for message in turn]
+            if any(str(message.get("tool_name", "")).startswith("memory_") for message in prior_messages):
+                mark_private()
             messages: list[dict[str, Any]] = [*prior_messages, {"role": "user", "content": user_text}]
             turn_start = len(prior_messages)
             tool_results: list[ToolResult] = []
@@ -71,7 +76,10 @@ class AgentCore:
                 self._save_turn(messages[turn_start:])
                 return AgentResponse(text, 0.0, 1, (result,))
 
+            llm_round = 0
             while True:
+                llm_round += 1
+                logging.getLogger("grub.agent").debug("LLM round=%d tool_rounds=%d calls_used=%d", llm_round, rounds_used, calls_used)
                 raw_message, elapsed = self.llm.chat_messages(messages, tools=self.registry.schemas())
                 llm_seconds += elapsed
                 assistant_message = self._assistant_message(raw_message)
@@ -83,6 +91,12 @@ class AgentCore:
                     if unresolved_errors:
                         text = self._failure_summary(unresolved_errors)
                         messages.append({"role": "assistant", "content": text})
+                    if text is None:
+                        logging.getLogger("grub.agent").warning(
+                            "Empty Gemma final response; llm_rounds=%d tool_calls=%d unresolved_errors=%d",
+                            llm_round, calls_used, len(unresolved_errors),
+                        )
+                    logging.getLogger("grub.agent").debug("Agent completed; llm_rounds=%d tool_rounds=%d tool_calls=%d", llm_round, rounds_used, calls_used)
                     self._save_turn(messages[turn_start:])
                     return AgentResponse(
                         text=text,

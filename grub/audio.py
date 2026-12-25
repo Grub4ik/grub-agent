@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import logging
 import sys
 import threading
 import time
@@ -116,7 +117,7 @@ class AudioCapture:
                     except Exception:
                         pass
                 raise AudioError(f"Could not start microphone recording: {exc}") from exc
-        print("[REC] Recording...")
+        logging.getLogger("grub.audio").debug("Recording started")
 
     def stop_recording(self) -> Recording:
         with self._recording_lock:
@@ -141,7 +142,7 @@ class AudioCapture:
             if chunks
             else self._np.empty(0, dtype="float32")
         )
-        print(f"[REC] Stopped ({duration:.2f}s).")
+        logging.getLogger("grub.audio").debug("Recording stopped; duration=%.2fs", duration)
         if duration < MIN_AUDIO_SECONDS or audio.size == 0:
             raise AudioError("Recording was too short; request ignored.")
 
@@ -209,7 +210,7 @@ class AudioCapture:
 
     def _input_callback(self, indata, _frames, _time_info, status) -> None:
         if status:
-            print(f"\n[REC] Audio stream warning: {status}", file=sys.stderr)
+            logging.getLogger("grub.audio").warning("Audio stream: %s", status)
         with self._recording_lock:
             if self._stream is not None:
                 self._chunks.append(indata[:, 0].copy())

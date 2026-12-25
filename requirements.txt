@@ -9,5 +9,5 @@ nvidia-cudnn-cu12>=9,<10
 jsonschema
 chromadb>=1.0,<2
 yt-dlp
-supertonic==1.3.1
 kittenml==0.9.9
+ddgs==9.16.1

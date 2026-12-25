@@ -16,7 +16,8 @@ class ParallelSpeechTests(unittest.TestCase):
             ["Проверь IP 192.168.0.42.", "Версия 3.12.", "Спроси, напр. в чате.", "Остаток"],
         )
 
-    def test_synthesis_overlaps_playback_and_audio_stays_in_order(self):
+    @patch("grub.parallel_speech.prepend_pause", side_effect=lambda audio: audio)
+    def test_synthesis_overlaps_playback_and_audio_stays_in_order(self, pause):
         playing = threading.Event()
         second_ready = threading.Event()
         first_audio = Mock()

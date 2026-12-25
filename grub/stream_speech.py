@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import queue
+import logging
 import threading
 import time
 from collections.abc import Callable
 from contextlib import closing
 
+from .logging_config import bind_log_context
+
 from .chunker import SentenceChunker
 from .llm import OllamaClient, OllamaError
 from .playback import AudioPlayback
-from .tts import SpeechSynthesizer, SynthesizedAudio, clean_for_speech
+from .tts import SpeechSynthesizer, SynthesizedAudio, clean_for_speech, prepend_pause
 
 
 _END = object()
@@ -33,7 +36,13 @@ class StreamSpeechRequest:
 
     def mark(self, stage: str) -> None:
         with self._timings_lock:
+            first = stage not in self._timings
             self._timings.setdefault(stage, time.perf_counter() - self.started_at)
+            elapsed = self._timings[stage]
+        if first:
+            logging.getLogger("grub.pipeline").debug("Stage %s=%.3fs", stage, elapsed)
+            if stage == "first_output":
+                logging.getLogger("grub.playback").info("First audio latency=%.3fs", elapsed)
 
     def timings(self) -> dict[str, float]:
         with self._timings_lock:
@@ -131,8 +140,11 @@ class StreamSpeechRequest:
             self._put(self.audio_queue, _END)
 
         def play() -> None:
+            first = True
             for audio in self._items(self.audio_queue):
                 assert isinstance(audio, SynthesizedAudio)
+                if not first:
+                    audio = prepend_pause(audio)
                 if not playback.play(
                     audio.samples, audio.sample_rate, cancel=self.cancel,
                     on_started=on_playback_started,
@@ -140,6 +152,7 @@ class StreamSpeechRequest:
                 ):
                     self.cancel.set()
                     return
+                first = False
 
         def run_stage(name: str, stage: Callable[[], None]) -> None:
             try:
@@ -147,6 +160,7 @@ class StreamSpeechRequest:
                     stage()
             except Exception as exc:
                 if not self.cancel.is_set():
+                    logging.getLogger("grub.pipeline").error("Stage %s failed (%s)", name, type(exc).__name__, exc_info=True)
                     errors.put((name, exc))
                 self.cancel.set()
 
@@ -154,7 +168,7 @@ class StreamSpeechRequest:
         try:
             for name, stage in (("playback", play), ("tts", synthesize), ("llm", generate)):
                 worker = threading.Thread(
-                    target=run_stage, args=(name, stage), name=f"grub-stream-{name}", daemon=True,
+                    target=bind_log_context(run_stage), args=(name, stage), name=f"grub-stream-{name}", daemon=True,
                 )
                 worker.start()
                 workers.append(worker)
