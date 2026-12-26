@@ -30,11 +30,13 @@ class AgentCore:
         max_tool_rounds: int = MAX_TOOL_ROUNDS,
         max_tool_calls: int = MAX_TOOL_CALLS,
         playlist_tools: PlaylistTools | None = None,
+        memory=None,
     ) -> None:
         if history_turns < 1:
             raise ValueError("history_turns must be at least 1.")
         if max_tool_rounds < 1 or max_tool_calls < 1:
             raise ValueError("Tool-call limits must be positive.")
+        self.memory = memory
         self.playlist_tools = playlist_tools
         self.llm = llm
         self.registry = registry
@@ -57,6 +59,12 @@ class AgentCore:
                 mark_private()
             messages: list[dict[str, Any]] = [*prior_messages, {"role": "user", "content": user_text}]
             turn_start = len(prior_messages)
+            if self.memory is not None:
+                self.memory.begin_turn(user_text)
+                profile = self.memory.read()
+                if profile:
+                    mark_private()
+
             tool_results: list[ToolResult] = []
             unresolved_errors: dict[str, str] = {}
             llm_seconds = 0.0
@@ -164,6 +172,12 @@ class AgentCore:
                     return AgentResponse(text, llm_seconds, calls_used, tuple(tool_results), complete=False)
 
     def _save_turn(self, messages: list[dict[str, Any]]) -> None:
+        if self.memory is not None:
+            final = next((str(message.get("content") or "") for message in reversed(messages) if message.get("role")=="assistant" and not message.get("tool_calls")), "")
+            if any(message.get("role")=="tool" and not str(message.get("tool_name", "")).startswith("memory_") for message in messages):
+                final = "<external tool context excluded>"
+            self.memory.attach_context(final)
+            self.memory.schedule(self.llm)
         self._history.append(messages)
         self._history = self._history[-self.history_turns :]
 

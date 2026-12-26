@@ -23,11 +23,11 @@ A local voice assistant for Linux. Grub captures speech from a microphone, trans
 - F8 can interrupt spoken playback and start a new push-to-talk recording.
 - If a TTS engine, its model, or an output device is unavailable, text replies continue to work.
 - Native Ollama tool calling with JSON Schema validation and an explicit registry/executor.
-- Eleven core tools: system information, current local time, integer addition, SmartLED discovery, static RGB, rainbow, Music, Spectrum, audio-mode stop, YouTube search/open, and web search. Four fact-memory tools are registered when ChromaDB initializes.
+- Eleven core tools: system information, current local time, integer addition, SmartLED discovery, static RGB, rainbow, Music, Spectrum, audio-mode stop, YouTube search/open, and web search. One profile-update tool is registered when private memory initializes.
 - `restricted` tools are denied; only explicitly allowlisted SmartLED, memory, and YouTube write tools can run.
 - Tool execution is sequential, with limits of five tool rounds and eight tool calls per request.
 - No shell-command or file-operation tool is registered.
-- Optional persistent user-fact memory uses ChromaDB and local Ollama embeddings; it stores short facts, not conversation transcripts.
+- Private Markdown memory stores a compact user profile and a durable pending-message buffer.
 - `youtube_play_video` searches YouTube through the configured proxy and opens the best title/artist match in the default browser.
 - `web_search` uses Yahoo through DDGS by default, with selectable alternatives, and returns a small set of source titles, snippets, and links; it needs internet access but no API key.
 
@@ -36,7 +36,6 @@ A local voice assistant for Linux. Grub captures speech from a microphone, trans
 - Linux Mint and Python 3.10 or newer (developed with Python 3.12).
 - Ollama and the `gemma4:12b` model.
 - `jsonschema` for validating model-generated tool arguments.
-- `chromadb` for optional on-disk semantic memory.
 - A microphone accessible through PortAudio.
 - An NVIDIA GPU with compatible CUDA/cuDNN runtime libraries for GPU-based `faster-whisper` inference.
 - Internet access for the first Whisper model download. Transcription runs locally after the model is cached.
@@ -115,27 +114,15 @@ Run `ollama pull` only if the model has not already been downloaded. On its firs
 
 ### Persistent fact memory
 
-Grub can save stable facts the user shares about possessions, ongoing projects, and lasting preferences, then retrieve relevant facts by meaning in a later turn or session. It does not store full conversation transcripts. Sensitive information (such as passwords, secrets, health, or financial details) is not saved unless explicitly requested. You can ask what Grub remembers or ask it to forget a fact.
+Grub can save stable facts the user shares about possessions, ongoing projects, and lasting preferences, and automatically includes its compact profile in later dialogue, including after restart. A pending batch contains user messages and limited assistant context; external tool results are excluded. Access credentials are rejected. Questions and casual topic mentions are not evidence of personal interests. You can ask what Grub remembers or ask it to forget a fact.
 
-Memory uses ChromaDB's local `PersistentClient`, stored outside the repository at `~/.local/share/grub-agent/chroma` (or `$XDG_DATA_HOME/grub-agent/chroma`). The local Ollama embedding model defaults to `embeddinggemma`; install the Python package with `python -m pip install -r requirements.txt` and download the model once:
+Memory is a private Markdown profile at `~/.local/share/grub-agent/memory/memory.md`. `GRUB_MEMORY_PATH` overrides the file; `GRUB_MEMORY_AUTO=0` disables automatic analysis. Pending user messages are persisted in `pending.json` next to it. Every ten new messages a local Gemma maintenance request proposes NO_CHANGE or a full UPDATE. The current profile is injected into ordinary and streaming dialogue after restart. Tool outputs are not analysed as personal facts.
 
-```bash
-ollama pull embeddinggemma
-```
+`memory_update(instruction)` supports both proactive LLM decisions and direct user requests. The dialogue prompt encourages early saving of confirmed important user facts, stable preferences, projects and goals, and forbids treating a single question, a temporary mood or a model guess as a fact. The manager checks the proposed instruction against the actual user utterance. Both early updates and the ten-message analysis use the same profile, validation, compaction and atomic writer. Ordinary early updates and corrections preserve the pending messages and automatic-analysis count. Destructive forgetting/clearing still requires user intent; privacy-driven forgetting purges the old buffer and backups to prevent reintroduction of deleted facts. Full clearing additionally requires confirmation on a subsequent actual user turn. Normal updates use atomic replacement, owner-only permissions and five rotating backups. To restore, stop Grub, then call `FactMemory().restore(path_to_backup)` from the project environment. All memory and buffers must remain outside Git. Existing historical storage is retained; no Ollama models are removed.
 
-Embedding requests use Ollama's local `/api/embed` endpoint, ask Ollama to run the embedding model on CPU (`num_gpu: 0`), and keep it loaded for ten minutes. This avoids taking VRAM from Gemma and faster-whisper. EmbeddingGemma requires Ollama 0.11.10 or newer. The first embedding request may take longer while Ollama loads the model. Once the model and Python package are present, memory works without internet access.
+The profile revision is checked before every commit, including NO_CHANGE. A stale background analysis is rejected and retains its batch; the next eligible analysis reads the latest profile. A conflicting tool update is regenerated once against the newer profile, never merged mechanically. Buffered messages are tagged as older/newer than the profile so earlier observations must not undo newer corrections. Semantically equivalent facts rely on Gemma deduplication; exact-equivalent UPDATE text is treated as NO_CHANGE without rewriting or backing up the file. DEBUG memory events include source (`automatic`/`tool`), outcome and duration, never profile contents.
 
-Configuration:
-
-- `GRUB_MEMORY_PATH` — override the Chroma database directory.
-- `GRUB_EMBEDDING_MODEL` — override the Ollama embedding model name.
-- `GRUB_EMBEDDING_TIMEOUT` — embedding request timeout in seconds (default `20`).
-- `GRUB_MEMORY_MAX_DISTANCE` — cosine-distance cutoff for retrieval (default `0.55`; tune against your own facts and queries).
-- `GRUB_OLLAMA_URL` — Ollama base URL, shared with the chat client.
-
-The first version uses model-guided fact selection: Grub is instructed to save durable facts, but an LLM can occasionally miss a fact or classify it incorrectly. Confirm important facts by asking what it remembers. Saved Chroma documents and metadata are stored locally as ordinary files; they are not encrypted by Grub.
-
-Ask Grub to remember a durable fact naturally, then in a later session ask a related question. To review or remove facts, ask what it remembers or ask it to forget a specific item. Memory is optional: if Chroma cannot initialize, Grub continues without memory tools and prints a warning. If the embedding model is missing or Ollama is unavailable, the affected memory operation returns an error; ordinary chat remains available.
+Maintenance requests are serialized with conversation calls. Queued foreground dialogue wins over subsequent maintenance calls; an already-running model request cannot be preempted. Analysis and compaction reserve a separate 16384-token context and reject oversized input instead of truncating statements. Character limits are in `grub/memory.py`. Profile updates are model proposals: review important facts manually.
 
 ## Run
 
@@ -160,7 +147,7 @@ When Grub reports that it is ready, you can minimize the terminal and use other 
 
 Tool calls are selected by the model through Ollama's native `/api/chat` `tools` field. Grub sends the tool schemas on each agent request, validates each argument object locally, checks permissions, and then invokes only the registered Python handler. The assistant's tool-call message and each `role: tool` result are kept in the conversation sent back to Ollama. Only the final answer is printed and optionally sent to TTS.
 
-The registry explicitly registers `get_system_info`, `get_current_time`, `calculate_sum`, `discover_smartled`, `smartled_set_static`, `smartled_set_rainbow`, `smartled_start_music`, `smartled_start_spectrum`, `smartled_stop_audio_mode`, `youtube_play_video`, and `web_search`. Memory tools are additionally registered when ChromaDB initializes. Tool definitions live with their handlers under `grub/tools/`; no files are imported automatically from that folder.
+The registry explicitly registers `get_system_info`, `get_current_time`, `calculate_sum`, `discover_smartled`, `smartled_set_static`, `smartled_set_rainbow`, `smartled_start_music`, `smartled_start_spectrum`, `smartled_stop_audio_mode`, `youtube_play_video`, and `web_search`. The memory_update tool is registered when profile storage initializes. Tool definitions live with their handlers under `grub/tools/`; no files are imported automatically from that folder.
 
 `get_current_time` reads the host's local system clock at the time of the call and returns ISO 8601 date/time, timezone name, and UTC offset. It takes no model-supplied arguments and does not change the clock.
 
@@ -408,8 +395,7 @@ grub-agent/
 - sounddevice and NumPy — microphone capture, in-memory audio buffers, and output playback.
 - SoundCard — default speaker loopback capture for SmartLED Music and Spectrum modes.
 - faster-whisper / CTranslate2 — local speech recognition.
-- Ollama HTTP API — local LLM chat and local embeddings.
-- ChromaDB (optional) — persistent vector storage for user facts.
+- Ollama HTTP API — local dialogue and profile maintenance.
 - `jsonschema` — validation of model-generated tool arguments.
 - Kitten TTS 2 Mini / ONNX Runtime — default local CPU INT8 speech synthesis.
 - pynput — F8 push-to-talk when supported by the desktop session.

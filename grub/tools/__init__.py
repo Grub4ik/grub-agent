@@ -8,16 +8,8 @@ from .discover_smartled import (
     discover_smartled,
 )
 from .system_info import SYSTEM_INFO_SCHEMA, get_system_info
-from .memory import (
-    MEMORY_FORGET_SCHEMA,
-    MEMORY_LIST_SCHEMA,
-    MEMORY_SAVE_SCHEMA,
-    MEMORY_SEARCH_SCHEMA,
-    forget_user_fact,
-    list_user_facts,
-    save_user_fact,
-    search_user_facts,
-)
+from .memory import MEMORY_UPDATE_SCHEMA, update_memory
+
 from .smartled import (
     SMARTLED_MUSIC_SCHEMA,
     SMARTLED_RAINBOW_SCHEMA,
@@ -31,6 +23,7 @@ from .youtube import YOUTUBE_PLAY_SCHEMA, play_youtube_video
 from .web_search import WEB_SEARCH_SCHEMA, web_search
 
 __all__ = [
+    "MEMORY_UPDATE_SCHEMA", "update_memory",
     "CALCULATE_SUM_SCHEMA",
     "CURRENT_TIME_SCHEMA",
     "SMARTLED_DISCOVERY_SCHEMA",
@@ -42,10 +35,6 @@ __all__ = [
     "SYSTEM_INFO_SCHEMA",
     "YOUTUBE_PLAY_SCHEMA",
     "WEB_SEARCH_SCHEMA",
-    "MEMORY_FORGET_SCHEMA",
-    "MEMORY_LIST_SCHEMA",
-    "MEMORY_SAVE_SCHEMA",
-    "MEMORY_SEARCH_SCHEMA",
     "SmartLEDCommandError",
     "SmartLEDDiscoveryError",
     "SmartLEDTools",
@@ -55,8 +44,4 @@ __all__ = [
     "get_system_info",
     "play_youtube_video",
     "web_search",
-    "forget_user_fact",
-    "list_user_facts",
-    "save_user_fact",
-    "search_user_facts",
 ]

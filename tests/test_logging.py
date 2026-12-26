@@ -98,14 +98,14 @@ class LoggingTests(unittest.TestCase):
     def test_tool_outcome_duration_and_private_arguments(self):
         configure_logging(True, stream=self.output)
         registry = ToolRegistry()
-        registry.register(name="memory_save_fact", description="test", parameters={"type": "object"},
+        registry.register(name="memory_update", description="test", parameters={"type": "object"},
                           handler=lambda **kwargs: {"fact": "personal-fact-123"}, permission="read")
         with request_context():
-            result = ToolExecutor(registry).execute(ToolCall("memory_save_fact", {"text": "personal-fact-123"}))
+            result = ToolExecutor(registry).execute(ToolCall("memory_update", {"text": "personal-fact-123"}))
             log_dialogue("grub.reply", "personal-fact-123")
         self.assertTrue(result.success)
         output = self.output.getvalue()
-        self.assertIn("Tool memory_save_fact result=success duration=", output)
+        self.assertIn("Tool memory_update result=success duration=", output)
         self.assertIn("arguments=<private memory arguments>", output)
         self.assertNotIn("personal-fact-123", output)
 
@@ -178,7 +178,7 @@ class LoggingTests(unittest.TestCase):
         llm = Mock()
         llm.chat_messages.return_value = ({"content": "saved-personal-fact"}, .01)
         agent = AgentCore(llm, ToolRegistry(), Mock())
-        agent._history = [[{"role": "tool", "tool_name": "memory_list_facts", "content": "saved-personal-fact"}]]
+        agent._history = [[{"role": "tool", "tool_name": "memory_update", "content": "saved-personal-fact"}]]
         with request_context():
             response = agent.run("Продолжай")
             log_dialogue("grub.reply", response.text)

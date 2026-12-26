@@ -31,18 +31,11 @@ from grub.tools import (
     SYSTEM_INFO_SCHEMA,
     YOUTUBE_PLAY_SCHEMA,
     WEB_SEARCH_SCHEMA,
-    MEMORY_FORGET_SCHEMA,
-    MEMORY_LIST_SCHEMA,
-    MEMORY_SAVE_SCHEMA,
-    MEMORY_SEARCH_SCHEMA,
+    MEMORY_UPDATE_SCHEMA, update_memory,
     SmartLEDTools,
     calculate_sum,
     get_current_time,
-    forget_user_fact,
     get_system_info,
-    list_user_facts,
-    save_user_fact,
-    search_user_facts,
     play_youtube_video,
     web_search,
 )
@@ -162,18 +155,14 @@ def main() -> int:
         registry = ToolRegistry()
         smartled = SmartLEDTools()
         try:
-            memory = FactMemory(
-                path=os.environ.get("GRUB_MEMORY_PATH") or None,
-                ollama_url=os.environ.get("GRUB_OLLAMA_URL", "http://localhost:11434"),
-                embedding_model=os.environ.get("GRUB_EMBEDDING_MODEL", "embeddinggemma"),
-                timeout=float(os.environ.get("GRUB_EMBEDDING_TIMEOUT", "20")),
-                max_distance=float(os.environ.get("GRUB_MEMORY_MAX_DISTANCE", "0.55")),
-            )
+            memory = FactMemory(path=os.environ.get("GRUB_MEMORY_PATH") or None,
+                                auto=os.environ.get("GRUB_MEMORY_AUTO", "1") != "0")
         except (MemoryError, OSError, ValueError) as exc:
             memory = None
             with request_context():
                 mark_private()
-                logging.getLogger("grub.memory").warning("Memory disabled; check Chroma configuration (%s).", type(exc).__name__, exc_info=True)
+                logging.getLogger("grub.memory").warning("Memory disabled; check profile configuration (%s).", type(exc).__name__, exc_info=True)
+        llm.memory = memory
         registry.register(
             name="get_system_info",
             description="Get the operating system name, release, and architecture.",
@@ -274,37 +263,8 @@ def main() -> int:
             permission="read",
         )
         if memory is not None:
-            registry.register(
-                name="memory_save_fact",
-                description=(
-                    "Save a concise, stable fact explicitly shared by the user about their possessions, projects, "
-                    "or preferences. Do not save temporary or sensitive information without an explicit request."
-                ),
-                parameters=MEMORY_SAVE_SCHEMA,
-                handler=partial(save_user_fact, memory),
-                permission="write",
-            )
-            registry.register(
-                name="memory_search_facts",
-                description="Search the user's saved facts by meaning when one may help answer the current request.",
-                parameters=MEMORY_SEARCH_SCHEMA,
-                handler=partial(search_user_facts, memory),
-                permission="read",
-            )
-            registry.register(
-                name="memory_list_facts",
-                description="List saved user facts when the user asks what Grub remembers.",
-                parameters=MEMORY_LIST_SCHEMA,
-                handler=partial(list_user_facts, memory),
-                permission="read",
-            )
-            registry.register(
-                name="memory_forget_fact",
-                description="Forget one saved fact only when the user explicitly asks, using its exact ID.",
-                parameters=MEMORY_FORGET_SCHEMA,
-                handler=partial(forget_user_fact, memory),
-                permission="write",
-            )
+            registry.register(name="memory_update", description="Proactively save or update confirmed durable user facts, preferences, interests, goals and projects, or handle explicit memory requests. Never infer preferences from information questions, and never save guesses, temporary details or credentials. Avoid duplicate facts. Forget only on user request. Use exact instruction 'очисти память' for full clearing, which requires human confirmation. Profile is already in context; answer memory-review questions directly.",
+                              parameters=MEMORY_UPDATE_SCHEMA, handler=partial(update_memory, memory, llm), permission="write")
         playlist_tools = PlaylistTools()
         registry.register(
             name="play_playlist",
@@ -327,6 +287,7 @@ def main() -> int:
             parameters=WORK_PROTOCOL_SCHEMA, handler=work_protocol.stop, permission="write",
         )
         agent = AgentCore(
+            memory=memory,
             playlist_tools=playlist_tools,
             llm=llm,
             registry=registry,
@@ -343,8 +304,7 @@ def main() -> int:
                     "stop_music",
                     "start_work_protocol",
                     "stop_work_protocol",
-                    "memory_save_fact",
-                    "memory_forget_fact",
+                    "memory_update",
                 }},
             ),
             history_turns=_int_env("GRUB_HISTORY_TURNS", 10, 1, 50),
