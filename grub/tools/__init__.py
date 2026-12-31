@@ -11,11 +11,10 @@ from .system_info import SYSTEM_INFO_SCHEMA, get_system_info
 from .memory import MEMORY_UPDATE_SCHEMA, update_memory
 
 from .smartled import (
-    SMARTLED_MUSIC_SCHEMA,
     SMARTLED_RAINBOW_SCHEMA,
-    SMARTLED_SPECTRUM_SCHEMA,
     SMARTLED_STATIC_SCHEMA,
-    SMARTLED_STOP_AUDIO_SCHEMA,
+    SMARTLED_EFFECT_SCHEMA,
+    SMARTLED_EMPTY_SCHEMA,
     SmartLEDCommandError,
     SmartLEDTools,
 )
@@ -23,15 +22,14 @@ from .youtube import YOUTUBE_PLAY_SCHEMA, play_youtube_video
 from .web_search import WEB_SEARCH_SCHEMA, web_search
 
 __all__ = [
+    "SMARTLED_EMPTY_SCHEMA",
     "MEMORY_UPDATE_SCHEMA", "update_memory",
     "CALCULATE_SUM_SCHEMA",
     "CURRENT_TIME_SCHEMA",
     "SMARTLED_DISCOVERY_SCHEMA",
-    "SMARTLED_MUSIC_SCHEMA",
     "SMARTLED_RAINBOW_SCHEMA",
-    "SMARTLED_SPECTRUM_SCHEMA",
     "SMARTLED_STATIC_SCHEMA",
-    "SMARTLED_STOP_AUDIO_SCHEMA",
+    "SMARTLED_EFFECT_SCHEMA",
     "SYSTEM_INFO_SCHEMA",
     "YOUTUBE_PLAY_SCHEMA",
     "WEB_SEARCH_SCHEMA",

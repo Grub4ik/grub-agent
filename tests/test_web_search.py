@@ -58,6 +58,24 @@ class WebSearchTests(unittest.TestCase):
                 search.web_search("query")
             client.assert_not_called()
 
+    def test_phrase_quotes_removed_but_names_and_technical_punctuation_preserved(self):
+        items = [{"title": "Result", "href": "https://example.org", "body": "Snippet"}]
+        for value, expected in (
+            ('"Doom demands a banana split" meme origin', 'Doom demands a banana split meme origin'),
+            ('«Python» “3.12” „.NET‟ ＂C++＂ C# 192.168.0.42 O\'Connor O’Connor',
+             "Python 3.12 .NET C++ C# 192.168.0.42 O'Connor O’Connor"),
+        ):
+            with self.subTest(value=value), patch.object(search, "_run_search", return_value=items) as client:
+                result = search.web_search(value)
+                self.assertEqual(client.call_args.args[0], expected)
+                self.assertEqual(result["query"], expected)
+
+    def test_quote_only_query_rejected_without_network_request(self):
+        with patch.object(search, "_run_search") as client:
+            with self.assertRaises(ValueError):
+                search.web_search('"«»“”"')
+            client.assert_not_called()
+
     def test_backend_configuration(self):
         with patch.dict(os.environ, {"GRUB_SEARCH_BACKEND": " Yahoo "}), patch.object(search, "_run_search", return_value=[]) as client:
             with self.assertRaises(RuntimeError):

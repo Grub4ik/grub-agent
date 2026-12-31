@@ -26,9 +26,10 @@ class WorkProtocol:
             if rainbow["status"] == "not_found":
                 light = {"status": "not_found", "message": "Лента SmartLED не найдена."}
             else:
+                confirmed = rainbow.get("execution_confirmed") is True
                 light = {
-                    "status": "sent_unconfirmed",
-                    "message": "Отправил команду радуги.",
+                    "status": "confirmed" if confirmed else "sent_unconfirmed",
+                    "message": "Режим радуги подтверждён лентой." if confirmed else "Отправил команду радуги, выполнение не подтверждено.",
                 }
         except (RuntimeError, OSError) as exc:
             light = {"status": "error", "message": f"Не удалось подтвердить команду для ленты. {exc}"}

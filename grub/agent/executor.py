@@ -38,6 +38,7 @@ class ToolExecutor:
         logger = logging.getLogger("grub.tools")
         arguments = safe_arguments(parsed.arguments if isinstance(parsed, ToolCall) else None,
                                    private=private_request())
+        logger.info("Calling tool %s", name)
         logger.debug("Tool %s arguments=%s", name, arguments)
         started = perf_counter()
         result = self._execute(call)

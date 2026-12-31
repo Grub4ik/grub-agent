@@ -38,6 +38,8 @@ class StreamTests(unittest.TestCase):
         self.assertEqual((method, path), ("POST", "/prefix/api/chat"))
         self.assertIs(payload["stream"], True)
         self.assertIs(payload["think"], False)
+        self.assertIs(payload["truncate"], False)
+        self.assertEqual(payload["options"]["num_ctx"], 8192)
         self.assertNotIn("tools", payload)
         self.assertEqual(payload["messages"], [{"role": "system", "content": "System"}, *self.messages])
         self.assertEqual(next(stream)["message"]["content"], "!")
@@ -83,6 +85,16 @@ class StreamTests(unittest.TestCase):
             list(self.client.chat_messages_stream(self.messages))
         self.connection.close.assert_called_once()
         self.persistent.close.assert_not_called()
+
+    def test_context_overflow_closes_stream_without_retry(self):
+        response = self.response(
+            b'{"error":"request (9000 tokens) exceeds the available context size (8192 tokens)"}', 400,
+        )
+        with self.assertRaisesRegex(OllamaError, "Контекст переполнен"):
+            list(self.client.chat_messages_stream(self.messages))
+        self.assertTrue(response.closed)
+        self.connection.close.assert_called_once()
+        self.connection.request.assert_called_once()
 
     def test_interrupted_read_closes_response(self):
         class BrokenResponse(io.BytesIO):

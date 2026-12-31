@@ -137,12 +137,14 @@ class LoggingTests(unittest.TestCase):
         with patch.object(client, "_request", return_value={
             "message": {"content": "", "thinking": "hidden-thinking-xyz"},
             "done": True, "done_reason": "length", "eval_count": 12,
+            "prompt_eval_count": 7000,
         }):
             message, elapsed = client.chat_messages([])
         client.close()
         output = self.output.getvalue()
         self.assertIn("Empty Gemma response", output)
         self.assertIn("done_reason=length", output)
+        self.assertIn("prompt_tokens=7000 num_ctx=8192 truncate=false", output)
         self.assertNotIn("hidden-thinking-xyz", output)
         self.assertEqual(message["content"], "")
 

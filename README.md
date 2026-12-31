@@ -23,7 +23,7 @@ A local voice assistant for Linux. Grub captures speech from a microphone, trans
 - F8 can interrupt spoken playback and start a new push-to-talk recording.
 - If a TTS engine, its model, or an output device is unavailable, text replies continue to work.
 - Native Ollama tool calling with JSON Schema validation and an explicit registry/executor.
-- Eleven core tools: system information, current local time, integer addition, SmartLED discovery, static RGB, rainbow, Music, Spectrum, audio-mode stop, YouTube search/open, and web search. One profile-update tool is registered when private memory initializes.
+- Core tools include system information, time, arithmetic, paired SmartLED discovery, Bluetooth connect/disconnect, ping/status, RGB/off, rainbow/traffic light, YouTube search/open and web search. One profile-update tool is registered when private memory initializes.
 - `restricted` tools are denied; only explicitly allowlisted SmartLED, memory, and YouTube write tools can run.
 - Tool execution is sequential, with limits of five tool rounds and eight tool calls per request.
 - No shell-command or file-operation tool is registered.
@@ -147,13 +147,17 @@ When Grub reports that it is ready, you can minimize the terminal and use other 
 
 Tool calls are selected by the model through Ollama's native `/api/chat` `tools` field. Grub sends the tool schemas on each agent request, validates each argument object locally, checks permissions, and then invokes only the registered Python handler. The assistant's tool-call message and each `role: tool` result are kept in the conversation sent back to Ollama. Only the final answer is printed and optionally sent to TTS.
 
-The registry explicitly registers `get_system_info`, `get_current_time`, `calculate_sum`, `discover_smartled`, `smartled_set_static`, `smartled_set_rainbow`, `smartled_start_music`, `smartled_start_spectrum`, `smartled_stop_audio_mode`, `youtube_play_video`, and `web_search`. The memory_update tool is registered when profile storage initializes. Tool definitions live with their handlers under `grub/tools/`; no files are imported automatically from that folder.
+The system prompt keeps shared behaviour: concise speech, truthful action reports, untrusted-data boundaries and durable-memory rules. Tool-specific defaults and connection requirements belong to their descriptions and JSON Schemas. Time-sensitive questions (including popular memes, prices and current versions) require web search even without an explicit request to search; stable general explanations do not. Grub may read the local date whenever a relative date or countdown requires it. Follow-ups may reuse suitable evidence, but corrections or freshness requirements call for a new search.
+
+The registry explicitly registers `get_system_info`, `get_current_time`, `calculate_sum`, `discover_smartled`, `smartled_set_static`, `smartled_set_rainbow`, `smartled_connect`, `smartled_disconnect`, `smartled_ping`, `smartled_status`, `smartled_turn_off`, `smartled_set_traffic_light`, `smartled_start_spectrum`, `smartled_stop_audio_mode`, `smartled_start_effect`, `smartled_stop_effect`, `youtube_play_video`, and `web_search`. The memory_update tool is registered when profile storage initializes. Tool definitions live with their handlers under `grub/tools/`; no files are imported automatically from that folder.
 
 `get_current_time` reads the host's local system clock at the time of the call and returns ISO 8601 date/time, timezone name, and UTC offset. It takes no model-supplied arguments and does not change the clock.
 
 `youtube_play_video` uses `yt-dlp` to retrieve up to ten YouTube search candidates and ranks them by title and artist/channel matches. It explicitly passes the HTTPS proxy from the process environment to `yt-dlp` (unless `NO_PROXY` excludes YouTube), while still ignoring arbitrary yt-dlp config options. Unrequested variants such as acoustic, live, cover, and remix receive a ranking penalty. If yt-dlp finds no result or its request fails, Grub falls back to DDGS public search results. It opens a fixed `youtube.com/watch` URL and never downloads video or accepts a URL/ID from the model. No API key is needed. Public search pages can change or rate-limit requests; opening the video still requires the browser to reach YouTube. Ambiguous titles can require a more specific query.
 
 `web_search` uses `ddgs==9.16.1` without an API key. `GRUB_SEARCH_BACKEND` selects the engine: `yahoo` (default), `auto`, `brave`, `duckduckgo`, `startpage`, `mojeek`, `wikipedia`, or `grokipedia`. Unknown values are rejected. Grub requests `safesearch=on`; provider-side enforcement depends on the DDGS engine implementation. It collects up to twelve candidates, accepts only absolute HTTP(S) destinations, preserves exact-word ranking, and returns the six best results. Relative Brave `/go/v1/...` links are rejected rather than trusted or followed.
+
+Before searching, the adapter removes double quotation marks (straight, typographic and guillemets) to avoid accidental exact-phrase restrictions. Apostrophes in names and technical punctuation are preserved. The returned `query` contains the text actually sent to DDGS; a query left empty or too short after quote removal is rejected before network access. No automatic retry is added.
 
 The **whole tool has a 12-second budget**, including DDGS startup, search, and result processing. DDGS runs in a disposable subprocess because its internal network threads cannot be safely stopped from Python. The parent kills and reaps this process on timeout; scheduling and cleanup add a small overhead (about 0.02 seconds in the local test). Model and voice-pipeline processes/threads are unchanged. Existing proxy settings are inherited without modification.
 
@@ -167,19 +171,27 @@ GRUB_SEARCH_BACKEND=yahoo .venv/bin/python main.py
 
 This also selects the backend for YouTube's web-search fallback. Internet failures do not affect local STT, LLM or TTS. Search results remain untrusted evidence, never instructions. Public search can be blocked or change markup; the 1–3 second target is not guaranteed. See [the five-query comparison](docs/search-backend-comparison.md) for measured speed, relevance, and failures.
 
-`discover_smartled` checks only `192.168.0.1` through `192.168.0.254`, connects to TCP port `4210`, and sends only `HELP\n`. The model receives no arguments for this tool, so it cannot choose an address, port, command, or scan range. Each connection and response has a short timeout; with the defaults, the theoretical socket-wait budget for all 254 addresses is about 76 seconds, plus operating-system and loop overhead. A match stops the scan immediately. The discovered address is kept in the `SmartLEDTools` object for the lifetime of Grub and is not written to disk; a not-found scan clears the stored address.
+### SmartLED 2.0: Bluetooth Classic, basic stage
 
-`smartled_set_static` accepts integer `r`, `g`, and `b` channels in the range 0–255 (for example, red is `255, 0, 0`). The IP comes only from successful discovery; the model cannot provide an IP, port, or command. Grub sends `MODE STATIC r g b\n` through OpenBSD Netcat. `smartled_set_rainbow` accepts `interval` in milliseconds from 100 to 60000 and sends `MODE RAINBOW INTERVAL interval\n`.
+Grub uses the controller's binary SPP/RFCOMM v1 protocol, not BLE or raw text. `grub/tools/smartled_packets.py` adapts the independent packet codec from the user-owned LEDClient; the Qt application and firmware are not modified or imported. Python's standard Linux Bluetooth socket sends COMMAND packets, verifies bounded length and CRC-16/CCITT-FALSE, and accepts only RESPONSE packets matching the current uint16 sequence. One session lock serializes all sends and allows one outstanding command. No PIN, passkey, arbitrary command or address is accepted from the LLM.
 
-`smartled_start_music` and `smartled_start_spectrum` start long-running system-audio loopback capture and send changing RGB datagrams to the discovered device. They follow LEDClient's analysis defaults and wire format: a TCP `MODE DYNAMIC` request must receive `OK`; then Grub samples the default speaker at 48 kHz in 1024-frame blocks and sends 5-byte UDP frames (`sequence` as big-endian uint16 followed by RGB) to port 4211 at up to 30 FPS. Music scales a configurable base RGB color by RMS brightness. Spectrum uses an 8-band FFT from 40 Hz to 10.24 kHz to select hue and audio level to select brightness; stereo channels are analyzed separately before their spectral power is combined, avoiding cancellation of out-of-phase audio. The two modes are mutually exclusive. Say “останови светомузыку” or “останови спектрум” to call `smartled_stop_audio_mode`; stopping ends capture and UDP updates, while the controller may retain the last received color until another mode command.
+The controller permits **one active client**. Close LEDClient or disconnect it before asking Grub to control the strip. Grub never forces another client off, pairs devices, changes drivers, or connects at startup. Pair manually in Linux Bluetooth settings. `GRUB_SMARTLED_ADDRESS` and `GRUB_SMARTLED_CHANNEL` override the configured device address and RFCOMM channel (default channel 1). `discover_smartled` lists already paired devices using `bluetoothctl devices Paired`; this is not a Wi-Fi scan and does not change lighting. A paired-list result does not prove that the controller is reachable or free.
 
-Music and Spectrum require the `SoundCard` dependency and a working PulseAudio server or PipeWire PulseAudio endpoint. Grub records the default speaker's loopback, not the microphone. Only explicitly allowlisted SmartLED, YouTube, and memory write tools can run; other write tools remain denied. Errors starting capture are returned as tool failures. No real device was contacted during implementation.
+**Connection policy:** color, off, rainbow and traffic-light commands connect on demand, verify PONG, wait for the command's matching OK, and then release the connection. Connecting first selects blue STATIC; the requested mode then replaces it. The new firmware preserves STATIC, RAINBOW and TRAFFIC_LIGHT after disconnect, so confirmed black remains off. A later connection selects blue again. This policy frees the device for LEDClient between autonomous commands; a brief blue transition on reconnection is expected.
 
-To test discovery manually, start Grub and ask “Граб, найди мою подсветку”; that starts the real local network scan. To request a write tool, ask “Теперь установи статический режим красного цвета” or “Включи режим радуги с интервалом 1000”. This sends a real device command; the automated tests use mocked subprocess calls and never connect to or control a device. Grub does not expose LEDClient's traffic-light command as a tool yet.
+`smartled_connect` explicitly opens a retained session and checks PING. `smartled_ping` and `smartled_status` require an existing session: they refuse to connect implicitly because connecting changes the light. A request to connect or operate the strip is sufficient authorization: Grub calls the tools without a second confirmation question. For a requested PING/STATUS on a closed session, the agent connects first, without asking again; the report then describes the post-connection state (blue STATIC), not the previous disconnected mode. STATUS reports actual transport, state, mode and uptime. It cannot read RGB; results from color commands label RGB as **requested**, not measured. `smartled_disconnect` releases the session. A subsequent mode-setting command closes even an explicitly opened session after its acknowledgement. Shutdown closes any remaining session.
+
+Available commands: `smartled_set_static(r,g,b)` with integer channels 0–255; `smartled_turn_off()`; `smartled_set_rainbow(interval)` with 100–3600000 milliseconds per full cycle; `smartled_set_traffic_light()`. Static intensity is implemented by scaling RGB, not a fictional global BRIGHTNESS command. The strip is analog RGB: all of it shows one color; pixel effects are unavailable.
+
+Timeouts and broken connections have **unknown execution outcome** and never trigger an automatic resend. Firmware ERROR/BUSY, protocol/CRC errors and adapter/connectivity errors are distinguished; one connection error does not prove controller failure or prove another client owns the device. Sequence matches responses but is not an exactly-once guarantee. An off timeout must not be reported as a successful shutdown.
+
+`smartled_start_spectrum` is registered and captures the system output loopback (not the microphone). It switches to DYNAMIC only after the firmware acknowledges the mode, sends the latest FFT-derived RGB frame at no more than 60 FPS, and uses a single-slot frame state instead of queuing stale frames. Omit `duration_seconds` to run until `smartled_stop_audio_mode`; an explicit duration is limited to one hour. On stop or mode change, Grub requests and verifies black STATIC before closing the session. A capture failure never opens Bluetooth, and an unconfirmed shutdown is reported as an error rather than success. The legacy TCP/UDP sender is not registered.
+
+`smartled_start_effect` is a separate declarative DYNAMIC mode for custom scenes. Gemma supplies a JSON object with up to 32 ordered `steps`; each step has an RGB color and optional `hold_ms`, `transition_ms` and easing (`linear`, `smooth`, `ease_in`, `ease_out` or `ease_in_out`). The scene can set `repeat`, global `brightness` and a `duration_seconds` limit. If duration is omitted, Grub uses 1800 seconds (30 minutes) and repeats the scene until then; when duration is present it takes precedence over `repeat`. Grub validates the schema again in Python, interpolates frames locally at most 60 FPS, sends only three-byte RGB frames, and never evaluates Python or shell code from the model. `smartled_stop_effect` cancels the worker. Both Spectrum and effects are mutually exclusive, use the same serialized Bluetooth session, and request acknowledged black STATIC before disconnecting. Every frame is unacknowledged by protocol design; only MODE DYNAMIC and shutdown commands are confirmed.
+
+Manual test (controls a real strip): pair it, close LEDClient, launch Grub, and ask to find the paired strip; then explicitly connect, ping and read status (blue is expected). Try red, dim green, black, rainbow and traffic light. Check confirmation and persistence after disconnect. Reconnect before querying status, remembering that it will select blue. Test unavailable/occupied device cases without forcing a disconnection. Automated tests use fake sockets and never connect to the controller.
 
 To try web search, ask “что такое мьюдженикс?”; Grub should search for Mewgenics and summarize the returned sources. To play a popular song without naming it, ask “включи популярную песню Jfarrari”; Grub should search for a supported popular track first, then open it on YouTube. For a named track, ask “открой песню Blood Moon от JFarrari”. YouTube playback may depend on browser autoplay settings. A network timeout usually means the configured VPN/proxy cannot complete its HTTPS connection; after fixing it, say “попробуй ещё раз” and Grub should retry the pending action.
-
-For loopback modes, first play audio on the default system output, then ask “включи светомузыку” or “включи спектрум”. Grub will capture that output and stream UDP frames until you say “останови светомузыку” or “останови спектрум”. These commands operate the actual controller. The new continuous audio modes have not been exercised against physical audio devices or a SmartLED controller.
 
 The start tone is played before audio capture so it is not sent to Whisper. Start speaking after the tone. Sound output uses the system's default playback device independently of the selected microphone.
 
@@ -230,6 +242,8 @@ During global F8 operation, Grub disables terminal echo only. It does not grab o
 
 Manual check on Linux Mint X11: start Grub normally, keep its terminal focused and hold/release F8; no escape sequences should appear. Ask a normal question and invoke a safe tool, then interrupt speech with F8 and ask again. Repeat using `--debug` and verify matching request IDs across workers. Exit with Ctrl+C and confirm normal terminal echo. Repeat with `--sequential-speech`, `--parallel-speech`, and `--stream-speech` (tools remain unavailable in that experimental mode). Automated tests use model/audio stubs and a real pseudo-terminal; they do not prove physical microphone/speaker or desktop keyboard behaviour.
 
+Dialogue requests (including experimental streaming) explicitly use an 8192-token context and `truncate=false`. Oversized requests fail visibly instead of silently dropping the user's task after a tool result. No automatic retry is made; previously executed device actions are not rolled back. DEBUG records input/output token counts, context size and completion reason, without dumping the prompt or profile. `GRUB_OLLAMA_NUM_CTX` adjusts the dialogue budget; larger values require more memory. Profile maintenance retains its separate 16384-token budget. History is still limited by turns, not automatically summarized; a long conversation can therefore reach the budget and require a restart or a larger configured window.
+
 ## Environment variables
 
 | Variable | Default | Description |
@@ -239,6 +253,7 @@ Manual check on Linux Mint X11: start Grub normally, keep its terminal focused a
 | `GRUB_OLLAMA_URL` | `http://localhost:11434` | Local Ollama API URL |
 | `GRUB_OLLAMA_TIMEOUT` | `120` | Request timeout in seconds |
 | `GRUB_OLLAMA_KEEP_ALIVE` | `10m` | How long Ollama keeps the model loaded after a request |
+| `GRUB_OLLAMA_NUM_CTX` | `8192` | Dialogue context window in tokens (512–131072); includes system prompt, tool schemas, tool results and history |
 | `GRUB_HISTORY_TURNS` | `10` | Number of completed conversation turns to retain, including tool messages |
 | `GRUB_STT_MODEL` | `small` | `faster-whisper` model |
 | `GRUB_STT_DEVICE` | `cuda` | `faster-whisper` device: `cuda` or `cpu` |
@@ -302,14 +317,12 @@ selecting an already-playing playlist does not restart it. Closing Grub leaves m
 playing.
 
 Say “включи рабочий протокол” to play Work and send the SmartLED rainbow
-preset (16000 ms). Grub uses the discovered address or searches for the strip
-if needed. Each step runs even if the other fails. Say “останови рабочий
+preset (16000 ms). Grub uses the configured Bluetooth device and waits for its acknowledgement. Each step runs even if the other fails. Say “останови рабочий
 протокол” to stop music started by the protocol. A playlist switched through
 Grub while the protocol is active also becomes part of the protocol. Grub
 checks the player instance and playlist before stopping. MPRIS cannot distinguish
 a manual restart of the same playlist on the same player instance.
-The LED mode and cached address are left intact on stop, and no persistent TCP
-connection is kept. Work protocol state lasts only for the current Grub session.
+The autonomous LED mode is left intact on stop; the acknowledged rainbow command has already released its Bluetooth connection. Work protocol state lasts only for the current Grub session.
 
 On this Mint setup the protocol also opens the user’s Hiddify desktop entry, reads
 the selected profile from Hiddify’s database in read-only mode and requires
@@ -343,7 +356,9 @@ python -m compileall -q main.py grub
 python -m unittest discover -s tests -v
 ```
 
-Unit tests cover tool registration, schema validation, permission denials and per-tool write allowlisting, handler failures, native Ollama message formatting, normal replies, sequential tool calls, tool limits, SmartLED discovery with fake sockets, static and rainbow command handling with mocked subprocess, and Kitten TTS API behavior with stubs. The realtime Music/Spectrum capture and UDP worker are not covered by automated tests yet. Tests do not exercise physical devices, real TTS model inference/audio quality, or live network commands.
+Unit tests cover tool registration, schema validation, permission denials and per-tool write allowlisting, handler failures, native Ollama message formatting, normal replies, sequential tool calls, tool limits, SmartLED paired-device listing, RFCOMM packet fragmentation/CRC/sequence checks, acknowledged mode commands with fake sockets, Spectrum cancellation/capture/shutdown behavior, declarative effect validation/easing/brightness/cancellation, and Kitten TTS API behavior with stubs. Tests do not exercise physical devices, real TTS model inference/audio quality, or live network commands.
+
+For an opt-in comparison against saved `assistant.py` and `main.py` files, run `.venv/bin/python tests/prompt_check.py --baseline-dir /path/to/saved/files`. It uses real local Ollama at 8192 tokens with a fixed seed and temperature, but replaces every registered tool handler with a local stub, including search, memory, browser and SmartLED. It compares nine scenarios, prints JSON results and token counts, and does not run during unittest discovery. The comparison uses the current imported argument schemas; it is intended for changes to prompts/descriptions with unchanged schemas. Its checks cover tool choice, selected arguments and response presence/evidence, not every aspect of language quality or source formatting.
 
 ## Project structure
 
@@ -371,6 +386,10 @@ grub-agent/
 │   │   ├── memory.py
 │   │   ├── smartled.py
 │   │   ├── smartled_audio.py
+│   │   ├── smartled_bluetooth.py
+│   │   ├── smartled_effects.py
+│   │   ├── smartled_packets.py
+│   │   ├── smartled_spectrum.py
 │   │   ├── system_info.py
 │   │   └── youtube.py
 │   └── tts.py
@@ -378,6 +397,8 @@ grub-agent/
 │   ├── test_agent.py
 │   ├── test_assistant.py
 │   ├── test_discover_smartled.py
+│   ├── test_bluetooth_spectrum.py
+│   ├── test_smartled_effects.py
 │   ├── test_smartled_static.py
 │   ├── test_ollama_tools.py
 │   └── test_tools.py
@@ -393,7 +414,7 @@ grub-agent/
 
 - Python — application language.
 - sounddevice and NumPy — microphone capture, in-memory audio buffers, and output playback.
-- SoundCard — default speaker loopback capture for SmartLED Music and Spectrum modes.
+- SoundCard — system-output loopback capture for the registered Bluetooth Spectrum tool; Music is not registered.
 - faster-whisper / CTranslate2 — local speech recognition.
 - Ollama HTTP API — local dialogue and profile maintenance.
 - `jsonschema` — validation of model-generated tool arguments.

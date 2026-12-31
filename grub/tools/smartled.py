@@ -1,219 +1,88 @@
-"""In-memory SmartLED discovery state and fixed mode commands."""
+"""Existing SmartLED tools backed by the single configured Bluetooth session."""
+import json
+import logging
+from .smartled_spectrum import SpectrumController, SCHEMA as SMARTLED_SPECTRUM_SCHEMA
+from .smartled_effects import EffectController, SCHEMA as SMARTLED_EFFECT_SCHEMA
+from .discover_smartled import configuration, discover_smartled
+from .smartled_bluetooth import BluetoothSession, BluetoothError, ProtocolError
 
-from __future__ import annotations
-
-import ipaddress
-import subprocess
-from typing import Any
-
-from .discover_smartled import discover_smartled
-from .smartled_audio import (
-    SMARTLED_MUSIC_SCHEMA,
-    SMARTLED_SPECTRUM_SCHEMA,
-    SMARTLED_STOP_AUDIO_SCHEMA,
-    SmartLEDAudioModes,
-)
-
-
-SMARTLED_STATIC_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "r": {"type": "integer", "minimum": 0, "maximum": 255},
-        "g": {"type": "integer", "minimum": 0, "maximum": 255},
-        "b": {"type": "integer", "minimum": 0, "maximum": 255},
-    },
-    "required": ["r", "g", "b"],
-    "additionalProperties": False,
-}
-SMARTLED_RAINBOW_SCHEMA = {
-    "type": "object",
-    "properties": {
-        "interval": {"type": "integer", "minimum": 100, "maximum": 60000},
-    },
-    "required": ["interval"],
-    "additionalProperties": False,
-}
-
-_NETWORK = ipaddress.ip_network("192.168.0.0/24")
-_PORT = 4210
-_NC_COMMAND = "nc"
-_CONNECT_TIMEOUT_SECONDS = 2
-_PROCESS_TIMEOUT_SECONDS = 4.0
-_MAX_RESPONSE_CHARS = 512
-
-
-class SmartLEDCommandError(RuntimeError):
-    """Raised when Grub cannot safely send the fixed SmartLED command."""
-
+SMARTLED_STATIC_SCHEMA={'type':'object','properties':{c:{'type':'integer','minimum':0,'maximum':255} for c in ('r','g','b')},'required':['r','g','b'],'additionalProperties':False}
+SMARTLED_RAINBOW_SCHEMA={'type':'object','properties':{'interval':{'type':'integer','minimum':100,'maximum':3600000}},'required':['interval'],'additionalProperties':False}
+SMARTLED_EMPTY_SCHEMA={'type':'object','properties':{},'additionalProperties':False}
+SmartLEDCommandError=BluetoothError
 
 class SmartLEDTools:
-    """Keep the last discovered address in memory for this Grub process."""
+    def __init__(self):
+        address,channel=configuration()
+        self._session=BluetoothSession(address,channel)
+        self._spectrum=SpectrumController(self._session)
+        self._effect=EffectController(self._session)
 
-    def __init__(self) -> None:
-        self._ip: str | None = None
-        self._audio_modes = SmartLEDAudioModes()
+    def discover(self):return discover_smartled()
 
-    def discover(self) -> dict[str, Any]:
-        """Run discovery, clearing stale state and storing a valid found IP."""
-        self._ensure_audio_stopped()
-        self._ip = None
-        result = discover_smartled()
-        if result.get("status") == "not_found":
-            return result
-        if result.get("status") != "found":
-            raise SmartLEDCommandError("Discovery returned an unrecognized status.")
+    def connect(self):
+        self._session.connect()
+        return {'status':'connected','transport':'bluetooth_spp','message':'Подключение подтверждено PONG. Само подключение устанавливает синий STATIC.'}
 
-        raw_ip = result.get("ip")
-        try:
-            address = ipaddress.ip_address(raw_ip)
-        except (TypeError, ValueError) as exc:
-            raise SmartLEDCommandError("Discovery returned an invalid IP address.") from exc
-        if (
-            not isinstance(address, ipaddress.IPv4Address)
-            or address not in _NETWORK
-            or address in {_NETWORK.network_address, _NETWORK.broadcast_address}
-        ):
-            raise SmartLEDCommandError("Discovery returned an unusable host address in 192.168.0.0/24.")
+    def ping(self):
+        if not self._session.connected:raise BluetoothError('Not connected; call smartled_connect first. Connecting changes the strip to blue.')
+        if self._session.command('PING')!='PONG':raise ProtocolError('Invalid PING response')
+        return {'status':'ok','response':'PONG'}
 
-        self._ip = str(address)
-        return {"status": "found", "ip": self._ip, "port": _PORT}
+    def status(self):
+        if not self._session.connected:raise BluetoothError('Not connected. A new connection changes the strip to blue; call smartled_connect explicitly before reading STATUS.')
+        try:data=json.loads(self._session.command('STATUS'))
+        except (ValueError,TypeError) as exc:raise ProtocolError('STATUS was not valid JSON') from exc
+        if not isinstance(data,dict) or data.get('transport')!='bluetooth_spp' or data.get('mode') not in {'STATIC','RAINBOW','TRAFFIC_LIGHT','DYNAMIC'} or data.get('state') != 'CONNECTED' or type(data.get('uptime_ms')) is not int or data['uptime_ms'] < 0:
+            raise ProtocolError('Unexpected STATUS response')
+        return {'status':'ok','device':data,'rgb_readback_available':False}
 
-    def set_static(self, r: int, g: int, b: int) -> dict[str, Any]:
-        """Send validated RGB values to the address found in this session."""
-        self._ensure_audio_stopped()
-        for channel, value in (("r", r), ("g", g), ("b", b)):
-            # bool is a subclass of int, but is not a valid RGB channel.
-            if type(value) is not int or not 0 <= value <= 255:
-                raise SmartLEDCommandError(
-                    f"RGB channel {channel} must be an integer from 0 to 255."
-                )
-        command_bytes = f"MODE STATIC {r} {g} {b}\n".encode("ascii")
-        return self._send_command(command_bytes, "static", {"rgb": {"r": r, "g": g, "b": b}})
+    def disconnect(self):
+        self._spectrum.stop()
+        self._effect.stop()
+        self._session.close()
+        return {'status':'disconnected','message':'Bluetooth-соединение закрыто. Автономные режимы сохраняются; DYNAMIC при отключении переходит в красный STATIC.'}
 
-    def set_rainbow(self, interval: int) -> dict[str, Any]:
-        """Set rainbow interval in milliseconds on the discovered device."""
-        self._ensure_audio_stopped()
-        if type(interval) is not int or not 100 <= interval <= 60000:
-            raise SmartLEDCommandError("Rainbow interval must be an integer from 100 to 60000 milliseconds.")
-        command = f"MODE RAINBOW INTERVAL {interval}\n".encode("ascii")
-        return self._send_command(command, "rainbow", {"interval": interval})
+    def _mode(self,command,mode,**details):
+        was_running=self._spectrum.is_running
+        effect_running=self._effect.is_running
+        stopped=self._spectrum.stop()
+        effect_stopped=self._effect.stop()
+        if command=='MODE STATIC 0 0 0' and (was_running and stopped.get('off_confirmed') or effect_running and effect_stopped.get('off_confirmed')):
+            return {'status':'confirmed','mode':mode,'execution_confirmed':True,'connection_closed':True,**details}
+        with self._session.lock:
+            try:
+                self._session.connect()
+                if self._session.command(command)!='OK':raise ProtocolError('Mode change not acknowledged with OK')
+                return {'status':'confirmed','mode':mode,'execution_confirmed':True,'connection_closed':True,**details}
+            finally:self._session.close()
 
-    def set_work_rainbow(self) -> dict[str, Any]:
-        """Reuse a discovered address, or discover one before sending the preset."""
-        if self._ip is None and self.discover()["status"] == "not_found":
-            return {"status": "not_found"}
-        return self.set_rainbow(16000)
+    def set_static(self,r,g,b):
+        if any(type(v)is not int or not 0<=v<=255 for v in (r,g,b)):raise BluetoothError('RGB channels must be integers 0–255')
+        return self._mode(f'MODE STATIC {r} {g} {b}','static',requested_rgb={'r':r,'g':g,'b':b})
 
-    def start_music(self, **settings: Any) -> dict[str, Any]:
-        """Start system-audio-reactive Music mode in a background worker."""
-        return self._audio_modes.start_music(self._require_ip(), **settings)
+    def set_rainbow(self,interval):
+        if type(interval)is not int or not 100<=interval<=3600000:raise BluetoothError('Rainbow interval must be 100–3600000 milliseconds')
+        return self._mode(f'MODE RAINBOW INTERVAL {interval}','rainbow',interval=interval)
 
-    def start_spectrum(self, **settings: Any) -> dict[str, Any]:
-        """Start FFT Spectrum mode in a background worker."""
-        return self._audio_modes.start_spectrum(self._require_ip(), **settings)
+    def set_traffic_light(self):return self._mode('MODE TRAFFIC_LIGHT','traffic_light')
+    def turn_off(self):return self.set_static(0,0,0)
+    def set_work_rainbow(self):return self.set_rainbow(16000)
+    def start_spectrum(self, **settings):
+        self._effect.stop()
+        return self._spectrum.start(**settings)
 
-    def stop_audio_mode(self) -> dict[str, Any]:
-        """Stop the currently active Music or Spectrum audio stream."""
-        return self._audio_modes.stop()
+    def start_effect(self, **scene):
+        self._spectrum.stop()
+        return self._effect.start(**scene)
 
-    def close(self) -> None:
-        """Stop the background audio mode during Grub shutdown."""
-        self._audio_modes.close()
+    def stop_audio_mode(self):return self._spectrum.stop()
 
-    def _ensure_audio_stopped(self) -> None:
-        if self._audio_modes.is_running:
-            raise SmartLEDCommandError(
-                "A SmartLED audio mode is running; call smartled_stop_audio_mode before changing device mode."
-            )
+    def stop_effect(self):return self._effect.stop()
 
-    def _require_ip(self) -> str:
-        if self._ip is None:
-            raise SmartLEDCommandError(
-                "SmartLED has not been discovered in this Grub session; run discover_smartled first."
-            )
-        try:
-            address = ipaddress.ip_address(self._ip)
-        except ValueError as exc:
-            self._ip = None
-            raise SmartLEDCommandError("The stored SmartLED IP address is invalid.") from exc
-        if (
-            not isinstance(address, ipaddress.IPv4Address)
-            or address not in _NETWORK
-            or address in {_NETWORK.network_address, _NETWORK.broadcast_address}
-        ):
-            self._ip = None
-            raise SmartLEDCommandError("The stored SmartLED IP is not a usable host in 192.168.0.0/24.")
-        return str(address)
-
-    def _send_command(
-        self,
-        command_bytes: bytes,
-        mode: str,
-        details: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        """Send one application-defined command; model input never supplies it."""
-        address = self._require_ip()
-
-        command = [
-            _NC_COMMAND,
-            "-4",
-            "-N",
-            "-w",
-            str(_CONNECT_TIMEOUT_SECONDS),
-            address,
-            str(_PORT),
-        ]
-        try:
-            completed = subprocess.run(
-                command,
-                input=command_bytes,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                timeout=_PROCESS_TIMEOUT_SECONDS,
-                check=False,
-                shell=False,
-            )
-        except subprocess.TimeoutExpired as exc:
-            raise SmartLEDCommandError(
-                "Netcat timed out; the command may have reached the device, but delivery and execution are unknown."
-            ) from exc
-        except OSError as exc:
-            raise SmartLEDCommandError(
-                f"Could not run Netcat ({type(exc).__name__}: {exc}); no execution is confirmed."
-            ) from exc
-
-        response = _decode_output(completed.stdout)
-        if completed.returncode != 0:
-            detail = _decode_output(completed.stderr)
-            suffix = f" Netcat said: {detail}" if detail else ""
-            raise SmartLEDCommandError(
-                f"Netcat exited with status {completed.returncode}; the command may have reached "
-                f"the device, but execution is unknown.{suffix}"
-            )
-
-        # No acknowledgement format is specified for this command. A zero
-        # Netcat exit status only describes the local client process.
-        result = {
-            "status": "sent_unconfirmed",
-            "ip": address,
-            "port": _PORT,
-            "mode": mode,
-            "command": command_bytes.decode("ascii").rstrip("\n"),
-            "execution_confirmed": False,
-            "response_received": bool(response),
-            "response": response or None,
-        }
-        if details:
-            result.update(details)
-        return result
-
-
-def _decode_output(value: bytes | str | None) -> str:
-    """Decode and bound Netcat output before returning it to the agent."""
-    if not value:
-        return ""
-    if isinstance(value, bytes):
-        text = value.decode("utf-8", errors="replace")
-    else:
-        text = str(value)
-    return text.strip()[:_MAX_RESPONSE_CHARS]
+    def close(self):
+        try:self._spectrum.stop()
+        except BluetoothError as exc:logging.getLogger('grub.smartled').warning('Shutdown: %s',exc)
+        try:self._effect.stop()
+        except BluetoothError as exc:logging.getLogger('grub.smartled').warning('Effect shutdown: %s',exc)
+        finally:self._session.close()

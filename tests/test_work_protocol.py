@@ -63,14 +63,16 @@ class WorkProtocolTests(unittest.TestCase):
         self.assertFalse(player.stop_playlist(":1.9", "/work"))
         self.assertEqual(player._bus.call_count, 1)
 
-    def test_preset_discovers_only_when_needed_and_uses_fixed_interval(self):
+    def test_bluetooth_preset_uses_configured_device_without_wifi_discovery(self):
         led = SmartLEDTools()
-        led.discover = Mock(return_value={"status": "found"})
+        led.discover = Mock()
         led.set_rainbow = Mock()
         led.set_work_rainbow()
-        led.discover.assert_called_once_with()
-        led.set_rainbow.assert_called_once_with(16000)
-        led._ip = "192.168.0.42"
-        led.discover.reset_mock()
-        led.set_work_rainbow()
         led.discover.assert_not_called()
+        led.set_rainbow.assert_called_once_with(16000)
+
+    def test_confirmed_bluetooth_rainbow_is_reported_as_confirmed(self):
+        self.led.set_work_rainbow.return_value = {"status":"confirmed", "execution_confirmed":True}
+        result = self.protocol.start()
+        self.assertEqual(result["light"]["status"], "confirmed")
+        self.assertIn("подтверждён", result["light"]["message"])

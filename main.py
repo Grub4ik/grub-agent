@@ -23,11 +23,9 @@ from grub.tools import (
     CALCULATE_SUM_SCHEMA,
     CURRENT_TIME_SCHEMA,
     SMARTLED_DISCOVERY_SCHEMA,
-    SMARTLED_MUSIC_SCHEMA,
     SMARTLED_RAINBOW_SCHEMA,
-    SMARTLED_SPECTRUM_SCHEMA,
     SMARTLED_STATIC_SCHEMA,
-    SMARTLED_STOP_AUDIO_SCHEMA,
+    SMARTLED_EMPTY_SCHEMA,
     SYSTEM_INFO_SCHEMA,
     YOUTUBE_PLAY_SCHEMA,
     WEB_SEARCH_SCHEMA,
@@ -39,6 +37,7 @@ from grub.tools import (
     play_youtube_video,
     web_search,
 )
+from grub.tools.smartled import SMARTLED_SPECTRUM_SCHEMA, SMARTLED_EFFECT_SCHEMA
 from grub.tools.playlists import PLAY_PLAYLIST_SCHEMA, STOP_MUSIC_SCHEMA, PlaylistTools
 from grub.tools.work_protocol import WORK_PROTOCOL_SCHEMA, WorkProtocol
 from grub.tts import (
@@ -151,6 +150,7 @@ def main() -> int:
             history_turns=_int_env("GRUB_HISTORY_TURNS", 10, 1, 50),
             timeout=float(os.environ.get("GRUB_OLLAMA_TIMEOUT", "120")),
             keep_alive=os.environ.get("GRUB_OLLAMA_KEEP_ALIVE", "10m"),
+            num_ctx=_int_env("GRUB_OLLAMA_NUM_CTX", 8192, 512, 131072),
         )
         registry = ToolRegistry()
         smartled = SmartLEDTools()
@@ -179,7 +179,7 @@ def main() -> int:
         )
         registry.register(
             name="discover_smartled",
-            description="Discover a SmartLED device on the local network and return its IP address.",
+            description="Find the configured SmartLED 2.0 among already paired Bluetooth devices. Does not connect, change lighting or pair devices.",
             parameters=SMARTLED_DISCOVERY_SCHEMA,
             handler=smartled.discover,
             permission="read",
@@ -187,9 +187,9 @@ def main() -> int:
         registry.register(
             name="smartled_set_static",
             description=(
-                "Set the discovered SmartLED to static RGB color using integer channels r, g, b from 0 to 255. "
-                "Do not provide an IP, port, or command. "
-                "A successful Netcat send is not confirmation that the device applied it."
+                "Set Bluetooth SmartLED to static RGB color using integer channels r, g, b from 0 to 255. "
+                "Do not provide an address, channel, or command. "
+                "Only a matching OK confirms execution; connect on demand and disconnect after success, preserving STATIC."
             ),
             parameters=SMARTLED_STATIC_SCHEMA,
             handler=smartled.set_static,
@@ -198,46 +198,49 @@ def main() -> int:
         registry.register(
             name="smartled_set_rainbow",
             description=(
-                "Set the discovered SmartLED to rainbow mode. Provide interval in milliseconds, an integer from 100 to 60000. "
-                "Do not provide an IP, port, or command. A successful send does not confirm device execution."
+                "Set Bluetooth SmartLED to autonomous rainbow mode. Provide interval in milliseconds, an integer from 100 to 3600000. "
+                "Do not provide an address, channel, or command. Only matching OK confirms execution; disconnect after it, preserving RAINBOW."
             ),
             parameters=SMARTLED_RAINBOW_SCHEMA,
             handler=smartled.set_rainbow,
             permission="write",
         )
+        for name, description, handler, permission in (
+            ("smartled_connect", "Explicitly connect the configured Bluetooth SmartLED and verify PONG. Use only when the user asks to connect, ping or inspect the connection; mode tools connect on demand, so do not call this first for a lighting mode. Connecting sets blue STATIC; do not connect at startup. Other clients are never forcibly disconnected.", smartled.connect, "write"),
+            ("smartled_disconnect", "Release Grub Bluetooth connection. Autonomous modes persist, DYNAMIC becomes red STATIC.", smartled.disconnect, "write"),
+            ("smartled_ping", "PING an already open SmartLED connection; no implicit connection.", smartled.ping, "read"),
+            ("smartled_status", "Read actual mode/state/uptime from an already open SmartLED connection; RGB readback is unavailable. If disconnected, call smartled_connect then smartled_status without another permission question; connection changes the mode to blue STATIC.", smartled.status, "read"),
+            ("smartled_turn_off", "Turn off the strip with confirmed black STATIC, then disconnect. Do not claim off after a timeout.", smartled.turn_off, "write"),
+            ("smartled_set_traffic_light", "Select autonomous traffic-light mode and disconnect after OK.", smartled.set_traffic_light, "write"),
+        ):
+            registry.register(name=name, description=description, parameters=SMARTLED_EMPTY_SCHEMA, handler=handler, permission=permission)
+        registry.register(name="smartled_start_spectrum", description="Start Bluetooth Spectrum from system output audio, not microphone. Runs until stopped unless the user gives duration_seconds. Do not invent a duration or claim per-frame display confirmation.", parameters=SMARTLED_SPECTRUM_SCHEMA, handler=smartled.start_spectrum, permission="write")
+        registry.register(name="smartled_stop_audio_mode", description="Stop Spectrum, confirm black STATIC and disconnect; report errors if safe shutdown is unconfirmed.", parameters=SMARTLED_EMPTY_SCHEMA, handler=smartled.stop_audio_mode, permission="write")
         registry.register(
-            name="smartled_start_music",
+            name="smartled_start_effect",
             description=(
-                "Start continuous SmartLED Music mode driven by system output audio. "
-                "Optional RGB base color, sensitivity, noise threshold, attack/release, brightness range, and normalization settings are supported."
+                "Run a bounded declarative RGB scene on the whole analog SmartLED strip. "
+                "Connects on demand and replaces the active effect or Spectrum; do not connect or stop first, even when the user corrects a scene with 'стоп'. "
+                "Use RGB steps and schema fields only, never executable code or pixel effects. "
+                "Default duration is 1800 seconds; duration takes precedence over repeat. "
+                "MODE DYNAMIC is acknowledged, individual frames are not. Ends with confirmed black STATIC and disconnect."
             ),
-            parameters=SMARTLED_MUSIC_SCHEMA,
-            handler=smartled.start_music,
+            parameters=SMARTLED_EFFECT_SCHEMA,
+            handler=smartled.start_effect,
             permission="write",
         )
         registry.register(
-            name="smartled_start_spectrum",
-            description=(
-                "Start continuous SmartLED Spectrum mode driven by system output audio FFT. "
-                "Optional sensitivity (0-100) and noise threshold (0-30 percent) are supported."
-            ),
-            parameters=SMARTLED_SPECTRUM_SCHEMA,
-            handler=smartled.start_spectrum,
-            permission="write",
-        )
-        registry.register(
-            name="smartled_stop_audio_mode",
-            description="Stop the currently running SmartLED Music or Spectrum mode. Takes no arguments.",
-            parameters=SMARTLED_STOP_AUDIO_SCHEMA,
-            handler=smartled.stop_audio_mode,
+            name="smartled_stop_effect",
+            description="Stop the running declarative SmartLED RGB scene only when the user explicitly wants it stopped with no replacement mode. If the user asks for a new effect or corrects the previous mode, call smartled_start_effect directly; it cancels the old scene.",
+            parameters=SMARTLED_EMPTY_SCHEMA,
+            handler=smartled.stop_effect,
             permission="write",
         )
         registry.register(
             name="youtube_play_video",
             description=(
-                "Find a matching YouTube video or song with yt-dlp using the configured HTTPS proxy, then use public web search as a fallback. "
-                "Pass the exact title and artist when known, without request wording; never provide a URL or video ID. "
-                "This does not download the video."
+                "Find and open a matching YouTube video or song. Pass the exact title and artist when known, without request wording; "
+                "never provide a URL or video ID. Reports an opened page, not confirmed playback; no download."
             ),
             parameters=YOUTUBE_PLAY_SCHEMA,
             handler=play_youtube_video,
@@ -247,9 +250,13 @@ def main() -> int:
             name="web_search",
             description=(
                 "Search the public web for current, obscure, or user-requested information. "
-                "Return relevant source titles, snippets, and URLs. Preserve exact names from the user; never autocorrect "
-                "to a similar, more famous person. For a transliterated name, include both the spoken spelling and its "
-                "likely Latin spelling in the query. Add the requested topic, such as songs or discography."
+                "Returns source titles, snippets and URLs. Form a concise plain-text query from the exact subject "
+                "and a few relevant topic words; omit greetings and request filler. Quotation marks are removed before search; "
+                "use plain keywords. Avoid advanced search operators unless the user specifically requests restricted search. "
+                "Preserve names, established aliases and meaningful technical punctuation (C++, C#, .NET, versions and IP addresses); "
+                "never replace a name with a better-known one. For transliterated names, retain the spoken spelling "
+                "and add a likely Latin spelling when useful. Add dates or years only when supplied by the user or verified "
+                "from context or get_current_time; never guess a year to make a query seem current."
             ),
             parameters=WEB_SEARCH_SCHEMA,
             handler=web_search,
@@ -257,7 +264,7 @@ def main() -> int:
         )
         registry.register(
             name="get_current_time",
-            description="Get the current local date and time, including the system timezone. Takes no arguments.",
+            description="Get current local date/time and timezone when needed, including tomorrow, upcoming holidays and countdowns. Takes no arguments.",
             parameters=CURRENT_TIME_SCHEMA,
             handler=get_current_time,
             permission="read",
@@ -295,10 +302,9 @@ def main() -> int:
                 registry,
                 allowed_tool_permissions={"write": {
                     "smartled_set_static",
+                    "smartled_start_spectrum", "smartled_stop_audio_mode", "smartled_start_effect", "smartled_stop_effect",
+                    "smartled_connect", "smartled_disconnect", "smartled_turn_off", "smartled_set_traffic_light",
                     "smartled_set_rainbow",
-                    "smartled_start_music",
-                    "smartled_start_spectrum",
-                    "smartled_stop_audio_mode",
                     "youtube_play_video",
                     "play_playlist",
                     "stop_music",

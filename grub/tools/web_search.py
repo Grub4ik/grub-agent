@@ -156,10 +156,12 @@ def web_search(query: str) -> dict[str, Any]:
     """Search the public web and return relevant titles, snippets, and source URLs."""
     deadline = monotonic() + _TIMEOUT_SECONDS
     query = query.strip()
-    if len(query) < 2:
-        raise ValueError("Search query must contain at least 2 characters.")
     if len(query) > 200:
         raise ValueError("Search query cannot exceed 200 characters.")
+    # Remove phrase-search quotes, preserving apostrophes in names and technical punctuation.
+    query = query.translate(str.maketrans("", "", '\"«»“”„‟＂')).strip()
+    if len(query) < 2:
+        raise ValueError("Search query must contain at least 2 characters after removing quotes.")
 
     backend = os.environ.get("GRUB_SEARCH_BACKEND", "yahoo").strip().lower()
     if backend not in _SEARCH_BACKENDS:

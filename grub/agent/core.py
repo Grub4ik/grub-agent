@@ -61,9 +61,6 @@ class AgentCore:
             turn_start = len(prior_messages)
             if self.memory is not None:
                 self.memory.begin_turn(user_text)
-                profile = self.memory.read()
-                if profile:
-                    mark_private()
 
             tool_results: list[ToolResult] = []
             unresolved_errors: dict[str, str] = {}
